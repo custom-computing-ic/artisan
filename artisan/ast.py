@@ -377,14 +377,21 @@ class Ast(hgraph.HGraph):
             socket = context.socket(zmq.PULL)
             socket.bind('tcp://{}:{}'.format(addr, port))
 
-            thread.start()
-
-            while thread.is_alive():
-                result = socket.recv().decode('utf-8')
-                if result != "":
-                    report(self, eval((result)))
-                else:
-                    break
+            try:
+                thread.start()
+                while True:
+                    if socket.poll(timeout=100):
+                        result = socket.recv().decode('utf-8')
+                        if result:
+                            report(self, eval(result))
+                        else:
+                            break
+                    elif not thread.is_alive():
+                        break
+                thread.join()
+            finally:
+                socket.close()
+                context.term()
 
         else:
             thread.start()

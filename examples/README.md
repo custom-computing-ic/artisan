@@ -1,4 +1,4 @@
-# Tutorial
+# Examples
 
 ## Introduction
 * `app/`: application structure

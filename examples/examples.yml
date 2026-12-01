@@ -1,0 +1,5 @@
+filter:
+  include:
+    - "*"
+  exclude:
+    - "intro/view/view"

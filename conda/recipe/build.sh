@@ -1,21 +1,6 @@
 #!/bin/bash
-python -m pip install --no-build-isolation --no-deps . -vvv
-CARGO_DIR="$PREFIX/info/${PKG_NAME}_cargo"
-mkdir -p $CARGO_DIR
-python $RECIPE_DIR/reqs.py . ${CARGO_DIR}/requirements.txt
-
-if [ -f $RECIPE_DIR/post-install.sh ]; then
-cp $RECIPE_DIR/post-install.sh $CARGO_DIR
-fi
-
-if [ -d $RECIPE_DIR/script ]; then
-cp -r $RECIPE_DIR/script $CARGO_DIR
-fi
-
-cat << EOF > $PREFIX/bin/.${PKG_NAME}-post-link.sh
-#/bin/bash
-pip install -r ${CARGO_DIR}/requirements.txt
-if [ -f ${CARGO_DIR}/post-install.sh ]; then
-   bash ${CARGO_DIR}/post-install.sh  $PREFIX
-fi
-EOF
+set -euo pipefail
+python -m pip install --no-build-isolation --no-deps . -vv
+mkdir -p "$PREFIX/etc/conda/activate.d" "$PREFIX/etc/conda/deactivate.d"
+cp "$RECIPE_DIR/script/activate.sh" "$PREFIX/etc/conda/activate.d/artisan.sh"
+cp "$RECIPE_DIR/script/deactivate.sh" "$PREFIX/etc/conda/deactivate.d/artisan.sh"

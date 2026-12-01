@@ -56,7 +56,9 @@ class Profiler:
         def report(ast, data):
             self.data = data
 
-        self.ast.exec(report=report)
+        status = self.ast.exec(report=report)
+        if status != 0:
+            raise RuntimeError(f"profiled program failed (exit {status})")
 
         if not debug:
             self.ast.discard()

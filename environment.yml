@@ -4,14 +4,14 @@ channels:
    - conda-forge
 
 dependencies:
-   - python>=3.10
-   - ckiddo74::heterograph=2.0   
+   - python>=3.11
+   - ckiddo74::heterograph=2.1
    - pip
    - cppzmq=4.9.0
    - libboost-headers >=1.90,<1.91.0a0
-   - python-clang=15.0.7
-   - clang-format=15.0.7
-   - gxx=12.2.0
+   - python-clang=21.1.8
+   - clang-format=21.1.8
+   - clangxx=21.1.8
    - pip:
       - -e .
 

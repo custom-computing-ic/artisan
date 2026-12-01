@@ -42,7 +42,7 @@ class CodeInstrument:
         self.__changed.clear()
 
     def get_annotations(self, token):
-        tu = token.cursor.translation_unit
+        tu = token._tu
 
         if tu not in self.annotations:
             return None

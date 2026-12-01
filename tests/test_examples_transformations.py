@@ -1,17 +1,17 @@
-"""Tests derived from the intermediate and advanced tutorials."""
+"""Tests derived from the intermediate and advanced examples."""
 from artisan import Action, Ast
 
 
-def test_unparse_function(tutorial_project):
-    tutorial_project("intermediate/unparse")
+def test_unparse_function(example_project):
+    example_project("intermediate/unparse")
     ast = Ast("fib.cpp")
     fn = ast.query("fn{FunctionDecl}", where=lambda fn: fn.name == "fib")[0].fn
     code = fn.unparse()
     assert "fib" in code and "return" in code
 
 
-def test_instrumentation_pending_changes(tutorial_project, tmp_path):
-    tutorial_project("intermediate/instrumentation")
+def test_instrumentation_pending_changes(example_project, tmp_path):
+    example_project("intermediate/instrumentation")
     ast = Ast("fib.cpp", parse=False).clone(name=str(tmp_path / "clone"))
     fn = ast.query("fn{FunctionDecl}", where=lambda fn: fn.name == "fib")[0].fn
     fn.instrument(Action.before, code="// before fib\n")
@@ -22,8 +22,8 @@ def test_instrumentation_pending_changes(tutorial_project, tmp_path):
     assert "// before fib" in changed and "// begin fib" in changed
 
 
-def test_property_maps_survive_copy(tutorial_project):
-    tutorial_project("intermediate/pmaps")
+def test_property_maps_survive_copy(example_project):
+    example_project("intermediate/pmaps")
     ast = Ast("fib.cpp")
     ast.pmap = {"x": 2, "y": 3}
     fn = ast.query("fn{FunctionDecl}", where=lambda fn: fn.name == "fib")[0].fn
@@ -36,8 +36,8 @@ def test_property_maps_survive_copy(tutorial_project):
     assert copy.pmap[(fn.id, child.id)]["parent"] == fn.id
 
 
-def test_pragmas_parse_and_replace(tutorial_project):
-    tutorial_project("intermediate/pragmas")
+def test_pragmas_parse_and_replace(example_project):
+    example_project("intermediate/pragmas")
     ast = Ast("main.cpp")
     ast.parse_pragmas()
     module = ast.sources[0].module
@@ -54,8 +54,8 @@ def test_pragmas_parse_and_replace(tutorial_project):
     assert "#pragma artisan another" not in changed
 
 
-def test_attributes_parse_and_replace(tutorial_project, tmp_path):
-    tutorial_project("intermediate/attributes")
+def test_attributes_parse_and_replace(example_project, tmp_path):
+    example_project("intermediate/attributes")
     ast = Ast("main.cpp", parse=False).clone(name=str(tmp_path / "clone"))
     ast.parse_attributes()
     loop = ast.query("loop{WhileStmt}")[0].loop
@@ -64,8 +64,8 @@ def test_attributes_parse_and_replace(tutorial_project, tmp_path):
     assert "[[ artisan::loop ]]" in ast.sources[0].module.unparse(changes=True)
 
 
-def test_function_tokens(tutorial_project):
-    tutorial_project("advanced/tokens")
+def test_function_tokens(example_project):
+    example_project("advanced/tokens")
     ast = Ast("main.cpp")
     fn = ast.query("fn{FunctionDecl}")[0].fn
     spellings = [token.spelling for token in fn.tokens]
@@ -74,8 +74,8 @@ def test_function_tokens(tutorial_project):
     assert "return" in spellings
 
 
-def test_track_nodes_across_commit(tutorial_project, tmp_path):
-    tutorial_project("advanced/tracking")
+def test_track_nodes_across_commit(example_project, tmp_path):
+    example_project("advanced/tracking")
     ast = Ast("main.cpp", parse=False).clone(name=str(tmp_path / "clone"))
     rows = ast.query("fn{FunctionDecl} => loop{ForStmt} ={1}> body{CompoundStmt}",
                      where=lambda loop: loop.is_outermost())

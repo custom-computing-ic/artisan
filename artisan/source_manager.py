@@ -519,7 +519,7 @@ class CLSourceManager:
                         n -=1
                 else:
                     if len(attributes) > 0:
-                        if t.cursor.location == t.location:
+                        if t.cursor is not None and t.cursor.location == t.location:
                             cnode = self.get_cnode(t.cursor)
                             if cnode.__attrs__.attributes is None:
                                 cnode.__attrs__.attributes = []

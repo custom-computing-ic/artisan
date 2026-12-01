@@ -4,13 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "imperial-cc-artisan"
-version = "1.0"
+version = "1.5"
 authors = [
   { name="Gabriel Figueiredo", email="gabriel.figueiredo@imperial.ac.uk" },
 ]
 description = "Artisan metaprogramming approach for C++ programs"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 classifiers = [
     "Programming Language :: Python :: 3",
     "License :: OSI Approved :: Apache Software License",
