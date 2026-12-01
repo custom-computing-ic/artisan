@@ -52,12 +52,10 @@ This model scales from small scripts to large multi-file projects.
 
 ### Development environment
 
-Create a conda development environment as follows:
+From the repository root, create a Conda development environment:
 
 ```bash
-conda env create -f environment.yml
-# configure environment variables
-bash conda/recipe/post-install.sh artisan
+bash conda/create-conda-env.sh
 ```
 
 To activate the environment:
@@ -65,14 +63,26 @@ To activate the environment:
 conda activate artisan
 ```
 
-The environment installs Artisan in editable mode.
+The script installs Artisan in
+editable mode. Pass a name to use a different environment, for example
+`bash conda/create-conda-env.sh artisan-dev`.
+
+Alternatively, create the environment and install its activation scripts in
+two steps:
+
+```bash
+conda env create -f environment.yml
+bash conda/recipe/post-install.sh artisan
+```
+
+Then activate it with `conda activate artisan`.
 
 ### Use the published Conda package
 
-On Linux x86-64, create an environment with the published package:
+For a published build, create an environment with the package:
 
 ```bash
-conda create -n my-artisan -c ckiddo74 -c conda-forge python=3.12 artisan
+conda create -n my-artisan -c ckiddo74 -c conda-forge python=3.12 artisan=1.5
 conda activate my-artisan
 ```
 
@@ -101,9 +111,9 @@ You can then apply transformations or instrumentation to the matched nodes and w
 
 ---
 
-## Tutorials
+## Examples
 
-Artisan comes with an extensive, hands-on tutorial series located in the `tutorial/` directory:
+Artisan comes with hands-on examples in the `examples/` directory:
 
 - **intro/** – Core concepts and basic usage
 - **intermediate/** – More advanced queries and transformations
@@ -114,10 +124,12 @@ Artisan comes with an extensive, hands-on tutorial series located in the `tutori
 Start here:
 
 ```bash
-cd tutorial
+cd examples
 ```
 
-and follow the `README.md` files in each section.
+See [examples/README.md](examples/README.md) for the available examples. Run
+the Python examples with `python examples/run_examples.py` from the repository
+root; configure the selection in `examples/examples.yml`.
 
 ---
 
@@ -130,8 +142,8 @@ the repository root:
 python -m pytest tests
 ```
 
-The tutorial-based tests use libclang and `clang-format`. Integration tests also
-require `make` and `g++`; those checks are skipped when the respective tool is
+The example-based tests use libclang and `clang-format`. Integration tests also
+require `make` and Artisan's configured Conda compiler; those checks are skipped when the respective tool is
 unavailable. See [tests/README.md](tests/README.md) for details.
 
 ---
@@ -145,7 +157,7 @@ artisan/
 │   ├── query.py
 │   ├── instrumentation.py
 │   └── ...
-├── tutorial/             # Step-by-step tutorials
+├── examples/             # Step-by-step examples
 ├── conda/                # Conda build and environment files
 ├── pyproject.toml
 └── README.md

@@ -1314,16 +1314,16 @@ ast.discard()
 
 ## 10. Where to go next
 
-The repository's `tutorial/` directory contains focused examples:
+The repository's `examples/` directory contains focused examples:
 
-- `tutorial/intro/`: applications, nodes, entities, queries, references, loops,
+- `examples/intro/`: applications, nodes, entities, queries, references, loops,
   functions, and conditionals;
-- `tutorial/intermediate/`: unparsing, instrumentation, pragmas, attributes,
+- `examples/intermediate/`: unparsing, instrumentation, pragmas, attributes,
   and property maps;
-- `tutorial/advanced/`: tokens, execution/reporting, cloning, and node
+- `examples/advanced/`: tokens, execution/reporting, cloning, and node
   tracking;
-- `tutorial/runtime/`: use of the bundled C++ runtime; and
-- `tutorial/workflow/`: common analysis and transformation lifecycles.
+- `examples/runtime/`: use of the bundled C++ runtime; and
+- `examples/workflow/`: common analysis and transformation lifecycles.
 
 The most productive way to develop an Artisan metaprogram is incrementally:
 

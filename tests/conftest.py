@@ -4,15 +4,15 @@ import shutil
 import pytest
 
 
-TUTORIAL = Path(__file__).resolve().parents[1] / "tutorial"
+EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 
 
 @pytest.fixture
-def tutorial_project(tmp_path, monkeypatch):
-    """Copy a tutorial project before parsing or transforming its sources."""
+def example_project(tmp_path, monkeypatch):
+    """Copy an example project before parsing or transforming its sources."""
     def prepare(relative):
         project = tmp_path / "project"
-        shutil.copytree(TUTORIAL / relative, project)
+        shutil.copytree(EXAMPLES / relative, project)
         monkeypatch.chdir(project)
         return project
     return prepare
