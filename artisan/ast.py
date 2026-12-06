@@ -165,8 +165,16 @@ class Ast(hgraph.HGraph):
         print("[i] commiting ast")
 
 
-        for srcname in self.instr.changed:
-           self.source_manager.build_module(srcname=srcname, preprocessor_control=preprocessor)
+        # atomic: parse every changed module first (raises ParseError, leaving the
+        # ast and its pending annotations unchanged), then replace the modules
+        sm = self.source_manager
+        parsed = []
+        for srcname in sorted(self.instr.changed):
+            code = sm.emit_module(srcname=srcname, preprocessor_control=preprocessor)
+            parsed.append((srcname, sm.parse_module(srcname=srcname, code=code), code))
+
+        for (srcname, tu, code) in parsed:
+            sm.install_module(srcname=srcname, tu=tu, code=code)
 
         self.instr.reset()
 

@@ -19,8 +19,10 @@ class CodeInstrument:
 
     def clone(self):
         instr = CodeInstrument()
-        instr.annotations = self.annotations
-        instr.__changed = self.__changed
+        instr.annotations = {tu: {tid: dict(rec) for tid, rec in record.items()}
+                             for tu, record in self.annotations.items()}
+        instr.__changed = set(self.__changed)
+        return instr
 
     @property
     def num_changes(self):
@@ -73,6 +75,10 @@ class CodeInstrument:
         token_record = tu_record[tid]
 
         if annotation in token_record:
+            if annotation in (CodeInstrument.BEFORE, CodeInstrument.AFTER):
+                # several insertions at the same position: emitted in call order
+                token_record[annotation] += code
+                return
             raise RuntimeError("cnode %d already instrumented!" % cnode.id)
         token_record[annotation] = code
 

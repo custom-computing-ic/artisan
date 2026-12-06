@@ -9,6 +9,7 @@ from artisan import utils
 from artisan import cmdline
 
 from artisan.preprocessor import preprocess
+from artisan.errors import ParseError
 from artisan.factory.engine import to_cnode
 from collections import OrderedDict
 
@@ -194,62 +195,64 @@ class CLSourceManager:
         return cnode
 
     def build_module(self, *, srcname, preprocessor_control=None):
+        # emit and parse first: on a parse error the current module is left unchanged
+        code = self.emit_module(srcname=srcname, preprocessor_control=preprocessor_control)
+        tu = self.parse_module(srcname=srcname, code=code)
+        self.install_module(srcname=srcname, tu=tu, code=code)
 
+    def emit_module(self, *, srcname, preprocessor_control=None):
+        """Returns the code to parse for a module: the file on first load,
+        otherwise the current module with pending changes (aligned)."""
         source = self.sources[srcname]
 
         if source.module is None: # first time load
-            # 1. parsing code phase
             srcname_f = osp.join(self.workdir, source.name)
             print(f"    +--- {Fore.YELLOW}ast module{Fore.LIGHTBLACK_EX} ◀◀◀ {Fore.LIGHTCYAN_EX}{source.name}{Fore.LIGHTBLACK_EX} ({srcname_f}){Style.RESET_ALL}")
 
-            try:
-                with open(srcname_f, 'r') as f:
-                    code = f.read()
-
-            except FileNotFoundError as e:
-                print(f"   => cannot find source '{srcname_f}' in '{self.workdir} ")
-                sys.exit(-1)
-
-            # we are getting the source for the first time,
-            # we must preprocess it first
-            code=preprocess(code=code, defs=self.defs, args=self.args, control=preprocessor_control)
+            if not osp.isfile(srcname_f):
+                raise FileNotFoundError(f"cannot find source '{srcname_f}' in '{self.workdir}'")
+            with open(srcname_f, 'r') as f:
+                code = f.read()
         else:
             nchanges = self.ast.instr.num_module_changes(source.translation_unit)
             print(f"    +--- {Fore.YELLOW}ast module {Fore.LIGHTCYAN_EX}({source.name}){Fore.LIGHTBLACK_EX} ◀◀◀ {Fore.LIGHTBLACK_EX}{nchanges} change(s){Style.RESET_ALL}")
-            tuc=source.module
-            code = tuc.unparse(changes=True, align=True)
-            code=preprocess(code=code, defs=self.defs, args=self.args, control=preprocessor_control)
+            code = source.module.unparse(changes=True, align=True)
 
-            self.remove_module(source.name)
+        return preprocess(code=code, defs=self.defs, args=self.args, control=preprocessor_control)
 
-
+    def parse_module(self, *, srcname, code):
+        """Parses code with Clang. Raises ParseError on error-level diagnostics."""
         _cwd = os.getcwd()
         os.chdir(self.workdir)
-
-        tu = ci.TranslationUnit.from_source(filename=srcname,
-                                            unsaved_files=[(srcname, code)],
-                                            options=self.parse_options,
-                                            args=self.args + self.defs,
-                                            index=self.index)
-        os.chdir(_cwd)
-
-        # 2. checking for errors
         try:
-            if tu.diagnostics:
-                has_errors = False
-                for diag in tu.diagnostics:
-                    if diag.severity >= 3:
-                        print (f"   => {Fore.BLUE}{CLSourceManager.DIAGNOSTIC_SEVERITY[diag.severity]}: {diag.category_name}{Fore.RED}"
-                               f" [{utils.clang_location_str(diag.location)}]: {Fore.YELLOW}{diag.spelling}{Style.RESET_ALL}")
-                    if (not has_errors) and diag.severity >= 3:
-                        has_errors = True
-                if has_errors:
-                    raise ci.TranslationUnitLoadError("compilation error")
+            tu = ci.TranslationUnit.from_source(filename=srcname,
+                                                unsaved_files=[(srcname, code)],
+                                                options=self.parse_options,
+                                                args=self.args + self.defs,
+                                                index=self.index)
         except ci.TranslationUnitLoadError as e:
-            print("[x] exiting with errors!", file=sys.stderr)
-            sys.exit(-1)
+            raise ParseError(srcname, [str(e)]) from e
+        finally:
+            os.chdir(_cwd)
 
-        # 3. cnodes build
+        errors = []
+        for diag in tu.diagnostics:
+            if diag.severity >= 3:
+                print (f"   => {Fore.BLUE}{CLSourceManager.DIAGNOSTIC_SEVERITY[diag.severity]}: {diag.category_name}{Fore.RED}"
+                       f" [{utils.clang_location_str(diag.location)}]: {Fore.YELLOW}{diag.spelling}{Style.RESET_ALL}")
+                loc = diag.location
+                fname = loc.file.name if loc.file else srcname
+                errors.append(f"{fname}:{loc.line}:{loc.column}: "
+                              f"{CLSourceManager.DIAGNOSTIC_SEVERITY[diag.severity].lower()}: {diag.spelling}")
+        if errors:
+            raise ParseError(srcname, errors)
+
+        return tu
+
+    def install_module(self, *, srcname, tu, code):
+        """Replaces the module (if any) with the nodes of a parsed translation unit."""
+        if self.sources[srcname].module is not None:
+            self.remove_module(srcname)
         self.__create_module_cnodes(srcname, tu, code)
 
     def __create_module_cnodes(self, srcname, tu, code):
