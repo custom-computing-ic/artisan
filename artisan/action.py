@@ -18,30 +18,33 @@ class Action:
             instr.annotate_token(cnode, token, CodeInstrument.IGNORE)
 
     @staticmethod
+    def _braced(cnode):
+        # the compound statement whose braces delimit 'begin'/'end':
+        # the node itself, or its body (functions, loops, if)
+        if cnode.entity == "CompoundStmt":
+            return cnode
+        body = getattr(cnode, "body", None)
+        if body is not None and body.entity == "CompoundStmt":
+            return body
+        raise RuntimeError(f"cnode {cnode.id} ({cnode.entity}) has no braced body: "
+                           "'begin'/'end' require a CompoundStmt or a node whose body is a CompoundStmt!")
+
+    @staticmethod
     def begin(instr, cnode, tokens, code):
-        found_token = False
-        for token in tokens:
-            if token.kind == ci.TokenKind.PUNCTUATION and token.spelling == '{':
-                found_token = True
-                break
-        if found_token:
-            # we add "\n" to allow freezing the node
-            instr.annotate_token(cnode, token, CodeInstrument.AFTER, code)
-        else:
+        braced = Action._braced(cnode)
+        token = next(iter(braced.tokens), None)
+        if token is None or token.kind != ci.TokenKind.PUNCTUATION or token.spelling != '{':
             raise RuntimeError("cannot find begin ({)!")
+        instr.annotate_token(cnode, token, CodeInstrument.AFTER, code)
 
     @staticmethod
     def end(instr, cnode, tokens, code):
-
-        found_token = False
-        for token in reversed(tokens):
-            if token.kind == ci.TokenKind.PUNCTUATION and token.spelling == '}':
-                found_token = True
-                break
-        if found_token:
-            instr.annotate_token(cnode, token, CodeInstrument.BEFORE, code)
-        else:
+        braced = Action._braced(cnode)
+        body_tokens = list(braced.tokens)
+        token = body_tokens[-1] if body_tokens else None
+        if token is None or token.kind != ci.TokenKind.PUNCTUATION or token.spelling != '}':
             raise RuntimeError("cannot find end (})!")
+        instr.annotate_token(cnode, token, CodeInstrument.BEFORE, code)
 
     @staticmethod
     def remove_semicolon(instr, cnode, tokens, verify=True):
