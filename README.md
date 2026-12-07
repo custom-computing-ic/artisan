@@ -105,14 +105,14 @@ C, C++, CUDA, OpenCL and HIP, configured with ordinary compiler flags:
 
 - **[The Artisan primer](artisan-primer.md)** is the complete guide, from a
   first metaprogram to a worked profiling example. Jump to:
-  [querying](artisan-primer.md#4-querying) ·
-  [originals and clones](artisan-primer.md#5-originals-and-clones) ·
-  [weaving](artisan-primer.md#6-weaving) ·
-  [macros](artisan-primer.md#7-macros) ·
-  [pragmas](artisan-primer.md#8-pragmas) ·
-  [running code](artisan-primer.md#9-running-code) ·
-  [pitfalls](artisan-primer.md#11-pitfalls) ·
-  [quick reference](artisan-primer.md#12-quick-reference)
+  * [querying](artisan-primer.md#4-querying) 
+  * [originals and clones](artisan-primer.md#5-originals-and-clones) 
+  * [weaving](artisan-primer.md#6-weaving) 
+  * [macros](artisan-primer.md#7-macros) 
+  * [pragmas](artisan-primer.md#8-pragmas) 
+  * [running code](artisan-primer.md#9-running-code) 
+  * [pitfalls](artisan-primer.md#11-pitfalls) 
+  * [quick reference](artisan-primer.md#12-quick-reference)
 - **[Examples](examples/README.md)** are small runnable scripts, from first
   queries to instrumentation, macros, pragmas and profiling. Run them all with
   `python examples/run_examples.py`.
