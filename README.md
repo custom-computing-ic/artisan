@@ -5,42 +5,11 @@ code into a graph you can query, rewrites it with plain text edits that Clang
 checks again, and builds and runs the result so you can measure it.
 All of this from short Python scripts.
 
-```python
-from artisan import Ast
-import artisan.weaver as weaver
-
-ast = Ast("main.cpp")
-
-# query: find every loop, and the function it is in
-for row in ast.query("fn{FunctionDecl} => loop{ForStmt}"):
-    print(row.fn.name, row.loop.location)
-
-# instrument: print each function's name when it is called
-with ast.clone() as w:                      # changes are made on a copy
-    for row in w.query("fn{FunctionDecl}", where=lambda fn: fn.body):
-        row.fn.body.weave(weaver.BEGIN, f'printf("{row.fn.name}\\n");')
-    w.commit()                              # apply the changes; Clang checks them
-    print(w.unparse())
-```
-
-```cpp
-void init()
-{
-  printf("init\n");
-  for (int i = 0; i < N; i++)
-  ...
-```
-
-Your files are never touched: changes happen in a clone, a formatted copy of
-the project.
+## Why Artisan
 
 Used for performance analysis and tuning, source-to-source transformation,
 instrumentation and tracing, hardware design flows (e.g. HLS), and compiler
 and program analysis research.
-
----
-
-## Why Artisan
 
 ### Query code like a graph
 
