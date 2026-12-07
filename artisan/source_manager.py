@@ -1,545 +1,323 @@
-import os
+"""Sources of an ast: parsing with libclang and building the node tree."""
+import bisect
 import os.path as osp
-import sys
-
-import clang.cindex as ci
-from colorama import Fore, Style
-
-from artisan import utils
-from artisan import cmdline
-
-from artisan.preprocessor import preprocess
-from artisan.errors import ParseError
-from artisan.factory.engine import to_cnode
 from collections import OrderedDict
 
-class CLSource:
-    def __init__(self, name):
-        self.name = name
-        self.cnodes = None
-        self.code = None
+import clang.cindex as ci
 
-        # clang translation unit, used for
-        # indexing cnodes by Clang cursors
+from artisan import utils  # registers extra libclang functions
+from artisan.errors import ParseError
+from artisan.factory.engine import to_cnode
+from artisan.log import logger
+from artisan.pragma import collect_pragmas
+from artisan.weaver import _EditSet
+
+DIAGNOSTIC_SEVERITY = ['Ignored', 'Note', 'Warning', 'Error', 'Fatal']
+
+CK = ci.CursorKind
+
+# preprocessing records attached to the module (not part of the code structure)
+PREPROCESSING_KINDS = {CK.PREPROCESSING_DIRECTIVE, CK.MACRO_DEFINITION,
+                       CK.MACRO_INSTANTIATION, CK.INCLUSION_DIRECTIVE}
+
+# nodes whose children are statements or declarations in a sequence
+SEQUENCE_KINDS = {CK.COMPOUND_STMT, CK.TRANSLATION_UNIT, CK.NAMESPACE, CK.LINKAGE_SPEC,
+                  CK.STRUCT_DECL, CK.CLASS_DECL, CK.UNION_DECL, CK.CLASS_TEMPLATE,
+                  CK.CLASS_TEMPLATE_PARTIAL_SPECIALIZATION}
+
+# nodes whose last child is a body statement
+LAST_CHILD_BODY_KINDS = {CK.FOR_STMT, CK.WHILE_STMT, CK.CXX_FOR_RANGE_STMT, CK.SWITCH_STMT,
+                         CK.CASE_STMT, CK.DEFAULT_STMT, CK.LABEL_STMT}
+
+_WHITESPACE = b" \t\r\n\f\v"
+
+
+class Source:
+    """One source file of an ast: its text, its Clang translation unit and its nodes."""
+
+    def __init__(self, name, path):
+        self.name = name          # relative to the ast's workdir
+        self.path = path          # absolute path
+        self.code = None          # bytes parsed by Clang (the in-memory source of truth)
         self.translation_unit = None
+        self.cnodes = None
+        self.edits = _EditSet()
+        self.pragmas = []
+        self.generation = 0       # incremented each time the source is (re)parsed
+        self._cursor_index = {}
+        self._lines = (None, [])  # (code, offsets where each line starts)
+
+    def position(self, offset):
+        """(line, column) of a byte offset, both from 1, as Clang counts them."""
+        code, starts = self._lines
+        if code is not self.code:
+            starts = [0] + [i + 1 for i, c in enumerate(self.code) if c == 10]
+            self._lines = (self.code, starts)
+        line = bisect.bisect_right(starts, offset)
+        return line, offset - starts[line - 1] + 1
 
     @property
     def module(self):
-        if self.cnodes is None:
-            return None
-        else:
-            # first element of cnodes is always
-            # a module (translation unit cursor)
-            return self.cnodes[0]
+        return self.cnodes[0] if self.cnodes else None
+
+    @property
+    def text(self):
+        return None if self.code is None else self.code.decode("utf-8")
 
     def __repr__(self):
-        return "(%s, %d cursor%s)" % (self.name,
-                                      len(self.cnodes) if self.cnodes is not None else 0,
-                                      "" if (self.cnodes is not None and len(self.cnodes) == 1) else "s")
+        n = len(self.cnodes) if self.cnodes is not None else 0
+        return f"({self.name}, {n} node{'' if n == 1 else 's'})"
 
-class CLSources:
-    @staticmethod
-    def prepare(srcnames: list, workdir):
-        pathnames = [ osp.abspath(s) for s in srcnames ]
 
-        # remove dupes
-        pathnames = list(OrderedDict.fromkeys(pathnames))
-        for p in pathnames:
-            if not osp.exists(p):
-                raise FileNotFoundError("cannot find source file %s!" % p)
+class Sources:
+    """The sources of an ast, indexed by position and by name."""
 
-        wd0 = osp.commonpath([osp.dirname(p) for p in pathnames])
+    def __init__(self, paths, workdir):
+        if len(paths) == 0:
+            raise ValueError("no source files specified")
+        paths = list(OrderedDict.fromkeys(osp.abspath(p) for p in paths))
+        for p in paths:
+            if not osp.isfile(p):
+                raise FileNotFoundError(f"cannot find source file: {p}")
 
-        if workdir is not None:
-            wduser = osp.abspath(workdir)
-            if not osp.exists(wduser):
-                raise RuntimeError(f"workdir cannot be found: {workdir}!")
-            if osp.commonpath([wduser]) != osp.commonpath([wduser, wd0]):
-                raise RuntimeError(f"specified workdir '{workdir}' does not contain sources in '{wd0}'!")
-            _workdir = wduser
-
+        common = osp.commonpath([osp.dirname(p) for p in paths])
+        if workdir is None:
+            workdir = common
         else:
-            _workdir = wd0
+            workdir = osp.abspath(workdir)
+            if not osp.isdir(workdir):
+                raise FileNotFoundError(f"workdir cannot be found: {workdir}")
+            if osp.commonpath([workdir, common]) != workdir:
+                raise ValueError(f"workdir '{workdir}' does not contain the sources in '{common}'")
+        if workdir == osp.abspath(osp.sep):
+            raise ValueError("invalid workdir: the root directory ('/')")
 
-        if _workdir == "/":
-            raise RuntimeError("invalid project dir: root ('/')!")
-
-        srcs = [ CLSource(osp.relpath(p, _workdir)) for p in pathnames]
-
-        return (_workdir, srcs)
-
-    def __init__(self, srcnames:list, workdir):
-
-        if len(srcnames) == 0:
-            raise RuntimeError("no source-file names specified!")
-
-        #db = [ (srcname, <CLSource>), ... ]
-        (self.workdir, self.db) = CLSources.prepare(srcnames, workdir)
-
-        # index_src: srcname => n
-        n = 0
-        self.idx_src = { }
-        for s in self.db:
-            self.idx_src[s.name] = n
-            n = n + 1
-
-        # index: vx => cnode
-        # this is used in ast[id] to get the cnode
-        self.idx_vx = { }
-
-        # index: tuc => cursor_hash => cnode
-        # this is used to convert a cursor to a cnode
-        self.idx_cursor = { }
-
-        # counter for iterator (self.__next__)
-        self.__i = 0
-
-    def set_module(self, srcname, tu, cnodes, code):
-
-        db_elem = self[srcname]
-        if db_elem.cnodes is not None:
-            raise RuntimeError(f"must clear module: {srcname}!")
-        db_elem.cnodes = cnodes
-        db_elem.code = code
-        db_elem.translation_unit = tu
-
-        # update indices
-        index = { }
-        for cnode in cnodes:
-            self.idx_vx[cnode.id] = cnode
-            cursor_hash = cnode.__cursor__.hash
-            index[cursor_hash] = cnode
-
-        #if len(index) != len(cnodes):
-        #    raise RuntimeError(f"internal error: invalid cnode indexing: indexed {len(index)} nodes, expected {len(cnodes)}!")
-
-        self.idx_cursor[tu] = index
-
-
-    def clear_module(self, srcname):
-        db_elem = self[srcname]
-
-        for cnode in db_elem.cnodes:
-            del self.idx_vx[cnode.id]
-
-        del self.idx_cursor[db_elem.translation_unit]
-
-        db_elem.cnodes = None
-        db_elem.code = None
-        db_elem.translation_unit = None
-
-    def __getitem__(self, item):
-        if type(item) == int:
-            return self.db[item]
-        if type(item) == str:
-            db_n = self.idx_src.get(item, None)
-            if db_n is None:
-                raise RuntimeError("invalid source file: %s" % item)
-            return self.db[db_n]
-        if type(item) == ci.Cursor:
-            source = item.source
-            return self[source]
-        raise RuntimeError("invalid source: %s!" % str(item))
+        self.workdir = workdir
+        self.db = [Source(osp.relpath(p, workdir), p) for p in paths]
+        self._by_name = {s.name: s for s in self.db}
+        self._by_tu = {}
+        self.idx_vx = {}
 
     def __len__(self):
         return len(self.db)
 
     def __iter__(self):
-        return self
+        return iter(self.db)
 
-    def __next__(self):
-        if self.__i < len(self):
-            ret = self.db[self.__i]
-            self.__i += 1
-            return ret
-        else:
-            self.__i = 0
-            raise StopIteration
+    def __getitem__(self, item):
+        if isinstance(item, int):
+            return self.db[item]
+        if isinstance(item, str):
+            src = self._by_name.get(item)
+            if src is None:
+                src = self._by_name.get(osp.relpath(osp.abspath(item), self.workdir))
+            if src is None:
+                raise KeyError(f"invalid source file: {item}")
+            return src
+        raise TypeError("sources are indexed by position (int) or name (str)")
+
+    def __repr__(self):
+        return repr(getattr(self, "db", []))
 
 
-class CLSourceManager:
-    DIAGNOSTIC_SEVERITY = ['Ignored', 'Note', 'Warning', 'Error', 'Fatal']
-
-    def __init__(self, ast, cmd, *, workdir):
+class SourceManager:
+    def __init__(self, ast, paths, flags, workdir):
         self.ast = ast
-
-        (srcnames, args, defs) = cmdline.parse(cmd)
-
-        self.args = args
-        self.defs = defs
+        self.flags = list(flags)
         self.parse_options = ci.TranslationUnit.PARSE_DETAILED_PROCESSING_RECORD
         self.index = ci.Index.create(excludeDecls=True)
-        self.sources = CLSources(srcnames, workdir)
-
-        # fallback: empty string means associate to TranslationUnit
-        self.__pragma_rules = [ lambda pragma: "" ]
+        self.sources = Sources(paths, workdir)
 
     @property
     def workdir(self):
         return self.sources.workdir
 
+    # -------------------------------------------------------------- cursors
     def get_cnode(self, cursor):
-        tu = cursor.translation_unit
-        if tu not in self.sources.idx_cursor:
-            raise RuntimeError(f"invalid cursor - translation unit not registered in this AST!")
-
-        index = self.sources.idx_cursor[tu]
-
-        hash = cursor.hash
-
-        if hash not in index:
-            raise  RuntimeError(f"cannot translate cursor into a cnode!")
-
-        cnode = index[hash]
-
+        source = self.sources._by_tu.get(cursor.translation_unit)
+        if source is None:
+            raise RuntimeError("invalid cursor: its translation unit does not belong to this ast")
+        cnode = source._cursor_index.get(cursor)
+        if cnode is None:
+            raise RuntimeError("cannot translate cursor into a cnode")
         return cnode
 
-    def build_module(self, *, srcname, preprocessor_control=None):
-        # emit and parse first: on a parse error the current module is left unchanged
-        code = self.emit_module(srcname=srcname, preprocessor_control=preprocessor_control)
-        tu = self.parse_module(srcname=srcname, code=code)
-        self.install_module(srcname=srcname, tu=tu, code=code)
+    # -------------------------------------------------------------- parsing
+    def read(self, source):
+        if not osp.isfile(source.path):
+            raise FileNotFoundError(f"cannot find source '{source.path}'")
+        with open(source.path, "rb") as f:
+            return f.read()
 
-    def emit_module(self, *, srcname, preprocessor_control=None):
-        """Returns the code to parse for a module: the file on first load,
-        otherwise the current module with pending changes (aligned)."""
-        source = self.sources[srcname]
-
-        if source.module is None: # first time load
-            srcname_f = osp.join(self.workdir, source.name)
-            print(f"    +--- {Fore.YELLOW}ast module{Fore.LIGHTBLACK_EX} ◀◀◀ {Fore.LIGHTCYAN_EX}{source.name}{Fore.LIGHTBLACK_EX} ({srcname_f}){Style.RESET_ALL}")
-
-            if not osp.isfile(srcname_f):
-                raise FileNotFoundError(f"cannot find source '{srcname_f}' in '{self.workdir}'")
-            with open(srcname_f, 'r') as f:
-                code = f.read()
-        else:
-            nchanges = self.ast.instr.num_module_changes(source.translation_unit)
-            print(f"    +--- {Fore.YELLOW}ast module {Fore.LIGHTCYAN_EX}({source.name}){Fore.LIGHTBLACK_EX} ◀◀◀ {Fore.LIGHTBLACK_EX}{nchanges} change(s){Style.RESET_ALL}")
-            code = source.module.unparse(changes=True, align=True)
-
-        return preprocess(code=code, defs=self.defs, args=self.args, control=preprocessor_control)
-
-    def parse_module(self, *, srcname, code):
+    def parse(self, source, code: bytes):
         """Parses code with Clang. Raises ParseError on error-level diagnostics."""
-        _cwd = os.getcwd()
-        os.chdir(self.workdir)
         try:
-            tu = ci.TranslationUnit.from_source(filename=srcname,
-                                                unsaved_files=[(srcname, code)],
+            tu = ci.TranslationUnit.from_source(filename=source.path,
+                                                unsaved_files=[(source.path, code)],
                                                 options=self.parse_options,
-                                                args=self.args + self.defs,
+                                                args=self.flags,
                                                 index=self.index)
         except ci.TranslationUnitLoadError as e:
-            raise ParseError(srcname, [str(e)]) from e
-        finally:
-            os.chdir(_cwd)
+            raise ParseError(source.name, [f"libclang could not parse the file ({e})"]) from e
 
         errors = []
         for diag in tu.diagnostics:
             if diag.severity >= 3:
-                print (f"   => {Fore.BLUE}{CLSourceManager.DIAGNOSTIC_SEVERITY[diag.severity]}: {diag.category_name}{Fore.RED}"
-                       f" [{utils.clang_location_str(diag.location)}]: {Fore.YELLOW}{diag.spelling}{Style.RESET_ALL}")
                 loc = diag.location
-                fname = loc.file.name if loc.file else srcname
+                fname = loc.file.name if loc.file else source.name
                 errors.append(f"{fname}:{loc.line}:{loc.column}: "
-                              f"{CLSourceManager.DIAGNOSTIC_SEVERITY[diag.severity].lower()}: {diag.spelling}")
+                              f"{DIAGNOSTIC_SEVERITY[diag.severity].lower()}: {diag.spelling}")
         if errors:
-            raise ParseError(srcname, errors)
-
+            raise ParseError(source.name, errors)
         return tu
 
-    def install_module(self, *, srcname, tu, code):
-        """Replaces the module (if any) with the nodes of a parsed translation unit."""
-        if self.sources[srcname].module is not None:
-            self.remove_module(srcname)
-        self.__create_module_cnodes(srcname, tu, code)
+    def install(self, source, tu, code: bytes):
+        """Replaces the nodes of a source with those of a parsed translation unit."""
+        if source.cnodes is not None:
+            self.remove(source)
+        source.code = code
+        source.translation_unit = tu
+        source.generation += 1
+        self.sources._by_tu[tu] = source
+        self._build(source, tu)
+        source.pragmas = collect_pragmas(source)
+        source.edits.clear()
+        logger.info(f"loaded {source.name} ({len(source.cnodes)} nodes)")
 
-    def __create_module_cnodes(self, srcname, tu, code):
-        # this method visits clang AST (only nodes that have location in the source)
+    def load(self, source, code=None):
+        code = self.read(source) if code is None else code
+        tu = self.parse(source, code)
+        self.install(source, tu, code)
 
-        # parent is a cursor
-        def visit(g, cursor, parent_cursor=None, parent_vx=None, depth=0):
-
-            if cursor.kind == ci.CursorKind.TRANSLATION_UNIT or ci.conf.lib.clang_Location_isFromMainFile(cursor.location):
-                # disabled C++ templates - there is an issue of replication when instantiating declaration
-                # check oneapi/kmeans.cpp
-                # if cursor.kind == ci.CursorKind.CLASS_TEMPLATE:
-                #     raise RuntimeError("C++ templates are not yet suppported.")
-
-                vx = None
-                if cursor.kind != ci.CursorKind.UNEXPOSED_EXPR: # we ignore nodes that are unexposed
-                    vx = ast.add_vx()
-
-                    # additional attributes
-                    tuc = None if parent_vx is None else cnodes[0]
-                    attrs={'ast': ast, 'id': vx, 'depth': depth, 'module': tuc, 'srcname': srcname}
-
-                    cnode = to_cnode(cursor=cursor, attrs=attrs)
-
-                    cnodes.append(cnode)
-
-                    if parent_vx is not None:
-                        ast.add_edge(parent_vx, vx)
-
-                    _parent_cursor = cursor
-                    _parent_vx = vx
-                    _depth = depth + 1
-
-
-                else:
-                    _parent_cursor = parent_cursor
-                    _parent_vx = parent_vx
-                    _depth = depth
-
-
-                # traverse children of this node
-                for child_cursor in cursor.get_children():
-                    visit(ast, child_cursor, _parent_cursor, _parent_vx, _depth)
-
-
+    def remove(self, source):
         ast = self.ast
+        ast.read_only = False
+        ast.remove_subgraph(source.module.id)
+        ast.read_only = True
+        for cnode in source.cnodes:
+            del self.sources.idx_vx[cnode.id]
+        self.sources._by_tu.pop(source.translation_unit, None)
+        source._cursor_index = {}
+        source.cnodes = None
+        source.code = None
+        source.translation_unit = None
+        source.pragmas = []
+
+    # -------------------------------------------------------------- tree
+    def _build(self, source, tu):
+        ast = self.ast
+        path = source.path
+        code = source.code
 
         cnodes = []
+        index = {}
+        visited = set()     # each cursor is visited once (e.g. 'struct X {...} x;')
+        children_of = {}    # vx -> [child cnodes]
+
+        def in_main_file(cursor):
+            f = cursor.location.file
+            return f is not None and f.name == path
+
         ast.read_only = False
-        visit(self, tu.cursor)
-        ast.read_only = True
+        # iterative pre-order traversal: (cursor, parent cnode, depth)
+        stack = [(tu.cursor, None, 0)]
+        while stack:
+            cursor, parent, depth = stack.pop()
+            if cursor in visited:
+                continue
+            visited.add(cursor)
 
-        self.sources.set_module(srcname, tu, cnodes, code)
-
-
-    def remove_module(self, srcname):
-        ast = self.ast
-
-        source = ast.sources[srcname]
-
-        module = source.module
-        tu = module.__cursor__.translation_unit
-
-        # remove vertices from graph
-        ast.read_only = False
-        ast.remove_subgraph(module.id)
-        ast.read_only = True
-
-        # removes all cnodes from sources
-        self.sources.clear_module(srcname)
-
-        # deallocate clang tu
-        del tu
-
-    def parse_pragmas(self, rules):
-
-        # an example of a pragma rule
-        # def artisan_pragmas(pragma):
-        #     if pragma[0] == "artisan" and pragma[1] == "top":
-        #         return "FunctionDecl"
-        #     return None
-        # ast.parse_pragmas([artisan_pragmas])
-
-        for source in self.sources:
-            # step 1: extract pragmas
-            pragmas = []
-
-            if source.module is None:
+            if cursor.kind != CK.TRANSLATION_UNIT and not in_main_file(cursor):
                 continue
 
-            tokens = source.module.__cursor__.get_tokens()
-            prev_line_num = -1
-            prev_token_is_directive = False
-            prev_token_is_pragma = False
-            is_part_of_pragma = False
-            prev_token = None
-            pragma = None
-            token_ini = None
-            token_end = None
-            for t in tokens:
-                line_num = t.location.line
-                is_new_line = line_num != prev_line_num
-                is_directive = is_new_line and t.kind == ci.TokenKind.PUNCTUATION and t.spelling == "#"
-                is_pragma = prev_token_is_directive and t.kind == ci.TokenKind.IDENTIFIER and t.spelling == "pragma"
-                if is_pragma:
-                    token_ini = prev_token
-                is_part_of_pragma = prev_token_is_pragma or (is_part_of_pragma and prev_line_num == line_num)
+            kids = list(cursor.get_children())
+            transparent = (cursor.kind == CK.UNEXPOSED_EXPR or
+                           (cursor.kind == CK.UNEXPOSED_STMT and len(kids) == 1))
+            if transparent and parent is not None:
+                node = parent
+                child_depth = depth
+            else:
+                vx = ast.add_vx()
+                attrs = {'ast': ast, 'id': vx, 'depth': depth,
+                         'module': cnodes[0] if cnodes else None,
+                         'srcname': source.name, 'source': source,
+                         'generation': source.generation}
+                node = to_cnode(cursor=cursor, attrs=attrs)
+                cnodes.append(node)
+                index[cursor] = node
+                children_of[vx] = []
+                if parent is not None:
+                    ast.add_edge(parent.id, vx)
+                    children_of[parent.id].append(node)
+                child_depth = depth + 1
 
-                if is_part_of_pragma:
-                    if pragma is None:
-                        pragma = []
-                    pragma.append(t.spelling)
-                    token_end = t
-                else:
-                    if pragma is not None:
-                        pragmas.append((pragma, token_ini, token_end))
-                        token_ini = None
-                        token_end = None
-                        pragma = None
+            for k in reversed(kids):
+                stack.append((k, node, child_depth))
+        ast.read_only = True
 
-                #print(is_part_of_pragma, t.kind, t.spelling, t.location.line, t.location.column)
-                prev_line_num = line_num
-                prev_token_is_directive = is_directive
-                prev_token_is_pragma = is_pragma
-                prev_token = t
+        source.cnodes = cnodes
+        source._cursor_index = index
+        for cnode in cnodes:
+            self.sources.idx_vx[cnode.id] = cnode
 
-            # step 2: iterate pragmas, associate to cnode according to rules
-            _rules = []
-            _rules.extend(self.__pragma_rules) # default rule list: TBD
-            if rules:
-                _rules.extend(rules)
+        # macro expansions in this file: (start, end, name)
+        macros = [(n._start0, n._end0, n.spelling) for n in cnodes
+                  if n.__cursor__.kind == CK.MACRO_INSTANTIATION]
 
-            for pragma in pragmas:
-                cnode = None
-                for rule in reversed(_rules): # priority: last element first
-                    entity = rule(pragma[0])
-                    if entity is not None:
-                        if type(entity) == bool:
-                            if entity:
-                                raise RuntimeError("Invalid return: 'True'!")
-                            else:
-                                break
-                        elif entity == "": # Module
-                            cnode = source.module
-                        else:
-                            pragma_line_num = pragma[1].location.line
-                            # not efficient, should use an index to speed it up
-                            for cn in source.cnodes:
-                                # ignore preprocessing
-                                if cn.__cursor__.kind.value not in [ci.CursorKind.PREPROCESSING_DIRECTIVE.value,
-                                                                    ci.CursorKind.MACRO_DEFINITION.value,
-                                                                    ci.CursorKind.MACRO_INSTANTIATION.value,
-                                                                    ci.CursorKind.INCLUSION_DIRECTIVE.value]:
-                                    if cn.location.line > pragma_line_num:
-                                        if cn.isentity(entity):
-                                            cnode = cn
-                                        else:
-                                            raise RuntimeError(f"error: #pragma ({source.name}:{pragma[0]}) on top of the wrong construct '{cn.entity}', expecting '{entity}'!")
-                                        break
-                        break
+        def macro_of(start, end):
+            for (ms, me, name) in macros:
+                if ms <= start and end <= me:
+                    return (ms, me, name)
+            return None
 
-                if cnode is not None:
-                    if cnode.pragmas is None:
-                        cnode.__attrs__.pragmas = []
-                    cnode.__attrs__.pragmas.append(pragma)
+        # extents, statements and macros (parents come before children in 'cnodes')
+        parent_of = {}
+        for cnode in cnodes:
+            for k in children_of[cnode.id]:
+                parent_of[k.id] = cnode
 
-    def parse_attributes(self):
-        for source in self.sources:
+        for cnode in cnodes:
+            a = cnode.__attrs__
+            start, end = cnode._start0, cnode._end0
+            parent = parent_of.get(cnode.id)
 
-            if source.module is None:
-                continue
+            m = macro_of(start, end) if cnode.__cursor__.kind not in PREPROCESSING_KINDS else None
+            a.macro = m[2] if m else None
+            pm = parent.__attrs__.macro_range if parent is not None else None
+            a.macro_range = (m[0], m[1]) if m else None
+            a.macro_root = m is not None and pm != a.macro_range
+            if m is not None and not a.macro_root:
+                # inside an expansion: no text of its own, so it covers the macro use
+                # (tokens from macro arguments would otherwise be empty)
+                start, end = m[0], m[1]
 
-            attributes = []
-
-            tokens = source.module.__cursor__.get_tokens()
-
-            prev_is_attribute = False
-            prev_is_second_open_bracket = False
-            prev_is_open_bracket = False
-            prev_is_close_bracket = False
-
-            prev_token = None
-            attributes = []
-
-            attribute_name = ""
-            attribute_dict = {} # {attr1, attr2, ...}
-            attribute_elem = [] # attr = (namespace, identifier, arg1, arg2,...)
-            args = []
-            namespace = ""
-            n = 0
-            ini_token = None
-
-            for t in tokens:
-                is_open_bracket = (t.kind == ci.TokenKind.PUNCTUATION) and (t.spelling == "[")
-                is_second_open_bracket = is_open_bracket and prev_is_open_bracket
-                is_close_bracket = (t.kind == ci.TokenKind.PUNCTUATION) and (t.spelling == "]")
-                is_second_close_bracket = is_close_bracket and prev_is_close_bracket
-                is_attribute = prev_is_second_open_bracket or prev_is_attribute
-
-                def gen_attribute(_namespace, _name, _args):
-                    if _namespace != "":
-                        ns = _namespace + "::"
-                    else:
-                        ns = ""
-
-                    ret = {f"{ns}{_name}": _args}
-
-                    return ret
-
-                if is_second_open_bracket and ini_token is None:
-                    ini_token = prev_token
-
-                if is_attribute:
-                    if t.kind == ci.TokenKind.KEYWORD and t.spelling=="using":
-                        t = next(tokens)
-                        namespace = t.spelling
-                        next(tokens)
-                    elif t.kind == ci.TokenKind.PUNCTUATION and t.spelling==",":
-                        attr = gen_attribute(namespace, attribute_name, args)
-                        attribute_dict.update(attr)
-                        attribute_name = ""
-                        args = []
-                    elif t.kind == ci.TokenKind.PUNCTUATION and t.spelling=="(":
-                        break_loop = False
-                        arg = ""
-                        while True:
-                            t = next(tokens)
-                            if t.kind == ci.TokenKind.PUNCTUATION and t.spelling==",":
-                                args.append(arg)
-                                arg = ""
-                            elif t.kind == ci.TokenKind.PUNCTUATION and t.spelling==")":
-                                args.append(arg)
-                                arg = ""
-                                break_loop = True
-                            else:
-                                arg += t.spelling
-
-                            if break_loop:
-                                break
-                    else:
-                        attribute_name += t.spelling
-
-                    if n == 0 and is_second_close_bracket:
-                        aname = attribute_name[0:-2]
-                        if aname in attribute_dict:
-                            raise RuntimeError(f"[x] attribute '{aname}' already exists in attribute annotation! ({t.location})")
-                        attr = gen_attribute(namespace, aname, args)
-
-                        attribute_dict.update(attr)
-                        attributes.append((attribute_dict, ini_token, t))
-
-                        is_attribute = False
-                        attribute_name = ""
-                        attribute_dict = {}
-                        attribute_elem = []
-                        namespace = ""
-                        args = []
-                        n = 0
-                        prev_token = None
-                        ini_token = None
+            a.is_stmt = parent is not None and _is_body(cnode, parent, children_of[parent.id])
+            if a.is_stmt and end > start and code[end - 1:end] != b";" \
+               and not (cnode.__cursor__.kind.is_statement() and code[end - 1:end] == b"}"):
+                p = end
+                while p < len(code) and code[p] in _WHITESPACE:
+                    p += 1
+                if code[p:p + 1] == b";":
+                    end = p + 1
+            a.start = start
+            a.end = end
 
 
-                    if is_second_open_bracket:
-                        n +=1
-
-                    if n > 0 and is_second_close_bracket:
-                        n -=1
-                else:
-                    if len(attributes) > 0:
-                        if t.cursor is not None and t.cursor.location == t.location:
-                            cnode = self.get_cnode(t.cursor)
-                            if cnode.__attrs__.attributes is None:
-                                cnode.__attrs__.attributes = []
-                            cnode.__attrs__.attributes.extend(attributes.copy())
-                            attributes = []
-
-                prev_is_open_bracket = is_open_bracket
-                prev_is_second_open_bracket = is_second_open_bracket
-                prev_is_close_bracket = is_close_bracket
-                prev_is_attribute = is_attribute
-                prev_token = t
-
-
-
-
-
-
-
-
-
+def _is_body(cnode, parent, siblings):
+    """True if cnode is a statement or declaration in its own right (it ends with ';'
+    when it is not a block): an element of a block, file, namespace or record, or the
+    body of a loop, if, switch or label."""
+    kind = parent.__cursor__.kind
+    if cnode.__cursor__.kind in PREPROCESSING_KINDS:
+        return False
+    if kind in SEQUENCE_KINDS:
+        return True
+    if not siblings:
+        return False
+    if kind in LAST_CHILD_BODY_KINDS:
+        return siblings[-1] is cnode
+    if kind == CK.DO_STMT:
+        return siblings[0] is cnode
+    if kind == CK.IF_STMT:
+        return cnode in siblings[1:3]
+    return False

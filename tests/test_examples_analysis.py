@@ -4,7 +4,7 @@ from artisan import Ast, RSet
 
 def test_multiple_sources(example_project):
     example_project("intro/app")
-    ast = Ast("gcd.cpp fib.cpp")
+    ast = Ast(["gcd.cpp", "fib.cpp"])
     assert {source.name for source in ast.sources} == {"gcd.cpp", "fib.cpp"}
     assert all(source.module is not None for source in ast.sources)
     assert ast.sources["gcd.cpp"].name == "gcd.cpp"

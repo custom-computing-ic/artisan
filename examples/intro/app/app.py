@@ -5,14 +5,10 @@
 # recommended way to import artisan
 from artisan import *
 
-# The Ast class receives as an argument a single command string, which includes:
-# 1) one or more C++ sources (src1.cpp src2.cpp ...),
-# 2) optional include headers (-I ... )
-# 3) optional defines (-DVAR=2).
-
-# If no explicit command is provided to Ast, then the command is supplied via sys.argv.
-
-ast = Ast('gcd.cpp fib.cpp')
+# The Ast class receives the source files (a path, or a list of paths), plus
+# optional compiler flags, e.g. Ast(["gcd.cpp", "fib.cpp"], flags=["-Iinc", "-DN=4"]).
+# A single command-line string also works: Ast.from_cmdline("gcd.cpp fib.cpp -Iinc").
+ast = Ast(["gcd.cpp", "fib.cpp"])
 
 # The property 'sources' provides direct access to each individual source file
 print(f"number of sources: {len(ast.sources)}")

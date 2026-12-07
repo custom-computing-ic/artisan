@@ -1,10 +1,12 @@
+import ast as pyast
+import ctypes
 import clang.cindex as ci
 
 # expose extra clang functions
 funcs = [
          ('clang_Location_isFromMainFile',[ci.SourceLocation], ci.c_int),
          ('clang_getRemappings',[ci.c_interop_string], ci.c_object_p),
-         ('clang_remap_getNumFiles', [ci.c_object_p], ci.c_int),
+         ('clang_remap_getNumFiles', [ci.c_object_p], ctypes.c_int),
         ]
 for f in funcs:
    ci.register_function(ci.conf.lib, f, ignore_errors=False)
@@ -54,22 +56,52 @@ def get_basetype_from_typedef(t):
     return base_type
 
 
-def get_cpp_attribute(cnode, name):    
-    
-    ret = None
-    attributes = cnode.attributes
-    if attributes is not None:
-        for attrs in attributes:
-            if name in attrs[0]:
-                if ret is None:
-                    ret = []
-                ret.append(attrs[0][name])
-    
-    return ret
+# constant evaluation (clang_Cursor_Evaluate)
+_EVAL_INT, _EVAL_FLOAT, _EVAL_OBJC_STR, _EVAL_STR, _EVAL_CF_STR = 1, 2, 3, 4, 5
+_eval_funcs = [
+    ('clang_Cursor_Evaluate', [ci.Cursor], ci.c_object_p),
+    ('clang_EvalResult_getKind', [ci.c_object_p], ctypes.c_int),
+    ('clang_EvalResult_isUnsignedInt', [ci.c_object_p], ctypes.c_uint),
+    ('clang_EvalResult_getAsLongLong', [ci.c_object_p], ctypes.c_longlong),
+    ('clang_EvalResult_getAsUnsigned', [ci.c_object_p], ctypes.c_ulonglong),
+    ('clang_EvalResult_getAsDouble', [ci.c_object_p], ctypes.c_double),
+    ('clang_EvalResult_getAsStr', [ci.c_object_p], ctypes.c_char_p),
+    ('clang_EvalResult_dispose', [ci.c_object_p], None),
+]
+for f in _eval_funcs:
+    ci.register_function(ci.conf.lib, f, ignore_errors=False)
 
 
-
-
-
-
-
+def evaluate(cursor):
+    """Evaluates a constant expression (or a variable's initializer) with Clang.
+    Returns an int, float or str, or None if it is not a constant."""
+    if cursor.kind == ci.CursorKind.STRING_LITERAL:
+        # libclang does not evaluate a bare string literal: read its spelling
+        text = cursor.spelling
+        if len(text) >= 2 and text[0] == '"' and text[-1] == '"':
+            try:
+                value = pyast.literal_eval(text)
+            except (ValueError, SyntaxError):
+                return None
+            return value if isinstance(value, str) else None
+        return None
+    if not (cursor.kind.is_expression() or cursor.kind == ci.CursorKind.VAR_DECL):
+        return None
+    lib = ci.conf.lib
+    res = lib.clang_Cursor_Evaluate(cursor)
+    if not res:
+        return None
+    try:
+        kind = lib.clang_EvalResult_getKind(res)
+        if kind == _EVAL_INT:
+            if lib.clang_EvalResult_isUnsignedInt(res):
+                return int(lib.clang_EvalResult_getAsUnsigned(res))
+            return int(lib.clang_EvalResult_getAsLongLong(res))
+        if kind == _EVAL_FLOAT:
+            return float(lib.clang_EvalResult_getAsDouble(res))
+        if kind in (_EVAL_OBJC_STR, _EVAL_STR, _EVAL_CF_STR):
+            s = lib.clang_EvalResult_getAsStr(res)
+            return None if s is None else s.decode("utf-8")
+        return None
+    finally:
+        lib.clang_EvalResult_dispose(res)

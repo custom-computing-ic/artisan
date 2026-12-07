@@ -1,32 +1,36 @@
 """Tests derived from the intermediate and advanced examples."""
-from artisan import Action, Ast
+from artisan import Ast
+from artisan.weaver import *
+
+
+def fib(ast):
+    return ast.query("fn{FunctionDecl}", where=lambda fn: fn.name == "fib")[0].fn
 
 
 def test_unparse_function(example_project):
     example_project("intermediate/unparse")
-    ast = Ast("fib.cpp")
-    fn = ast.query("fn{FunctionDecl}", where=lambda fn: fn.name == "fib")[0].fn
-    code = fn.unparse()
+    code = fib(Ast("fib.cpp")).unparse()
     assert "fib" in code and "return" in code
 
 
-def test_instrumentation_pending_changes(example_project, tmp_path):
+def test_instrumentation_pending_changes(example_project):
     example_project("intermediate/instrumentation")
-    ast = Ast("fib.cpp", parse=False).clone(name=str(tmp_path / "clone"))
-    fn = ast.query("fn{FunctionDecl}", where=lambda fn: fn.name == "fib")[0].fn
-    fn.instrument(Action.before, code="// before fib\n")
-    fn.instrument(Action.begin, code="// begin fib\n")
-    original = fn.unparse(changes=False)
-    changed = fn.unparse(changes=True)
-    assert "// before fib" not in original
-    assert "// before fib" in changed and "// begin fib" in changed
+    with Ast("fib.cpp").clone() as w:
+        fn = fib(w)
+        fn.weave(BEFORE, "// before fib\n")
+        fn.weave(BEGIN, "\n// begin fib\n")
+        assert "// before fib" not in fn.unparse()
+        changed = fn.unparse(changes=True)
+        assert "// before fib" in changed and "// begin fib" in changed
+        w.commit()
+        assert "// begin fib" in fib(w).unparse()
 
 
 def test_property_maps_survive_copy(example_project):
     example_project("intermediate/pmaps")
     ast = Ast("fib.cpp")
     ast.pmap = {"x": 2, "y": 3}
-    fn = ast.query("fn{FunctionDecl}", where=lambda fn: fn.name == "fib")[0].fn
+    fn = fib(ast)
     ast.pmap[fn.id]["name"] = fn.name
     child = next(iter(fn.children))
     ast.pmap[(fn.id, child.id)]["parent"] = fn.id
@@ -36,54 +40,44 @@ def test_property_maps_survive_copy(example_project):
     assert copy.pmap[(fn.id, child.id)]["parent"] == fn.id
 
 
-def test_pragmas_parse_and_replace(example_project):
+def test_pragmas_collect_and_replace(example_project):
     example_project("intermediate/pragmas")
     ast = Ast("main.cpp")
-    ast.parse_pragmas()
-    module = ast.sources[0].module
-    assert len(module.pragmas) == 4
-    def rewrite(pragma):
-        if pragma[0:2] == ["artisan", "loop"]:
-            return "#pragma HLS loop"
-        if pragma[0:2] == ["artisan", "another"]:
-            return False
-        return True
-    module.instrument(Action.pragmas, fn=rewrite)
-    changed = module.unparse(changes=True)
-    assert "#pragma HLS loop" in changed
-    assert "#pragma artisan another" not in changed
-
-
-def test_attributes_parse_and_replace(example_project, tmp_path):
-    example_project("intermediate/attributes")
-    ast = Ast("main.cpp", parse=False).clone(name=str(tmp_path / "clone"))
-    ast.parse_attributes()
-    loop = ast.query("loop{WhileStmt}")[0].loop
-    assert loop.attributes
-    loop.instrument(Action.attributes, fn=lambda attribute: "[[ artisan::loop ]]")
-    assert "[[ artisan::loop ]]" in ast.sources[0].module.unparse(changes=True)
+    assert all(p.words[0] == "artisan" for p in ast.pragmas)
+    assert len(ast.pragmas) == 4
+    loop = ast.query("loop{ForStmt}", where=lambda loop: loop.is_outermost())
+    foo_loop = min((r.loop for r in loop), key=lambda n: n.start)
+    assert [p.words[1] for p in foo_loop.pragmas] == ["loop"]
+    with ast.clone() as w:
+        for p in w.pragmas:
+            if p.words[1] == "loop":
+                p.weave(REPLACE, "#pragma HLS loop")
+            elif p.words[1] == "another":
+                p.weave(REPLACE, "")
+        w.commit()
+        out = w.unparse()
+        assert "#pragma HLS loop" in out
+        assert "#pragma artisan another" not in out
+        assert len(w.pragmas) == 3
 
 
 def test_function_tokens(example_project):
     example_project("advanced/tokens")
-    ast = Ast("main.cpp")
-    fn = ast.query("fn{FunctionDecl}")[0].fn
+    fn = Ast("main.cpp").query("fn{FunctionDecl}")[0].fn
     spellings = [token.spelling for token in fn.tokens]
-    assert "foo" in spellings
-    assert "for" in spellings
-    assert "return" in spellings
+    assert {"foo", "for", "return"} <= set(spellings)
 
 
-def test_track_nodes_across_commit(example_project, tmp_path):
+def test_track_nodes_across_commit(example_project):
     example_project("advanced/tracking")
-    ast = Ast("main.cpp", parse=False).clone(name=str(tmp_path / "clone"))
-    rows = ast.query("fn{FunctionDecl} => loop{ForStmt} ={1}> body{CompoundStmt}",
-                     where=lambda loop: loop.is_outermost())
-    assert rows
-    loops = [row.loop for row in rows]
-    for row in rows:
-        row.body.instrument(Action.replace, code="{ /* removed */ }")
-    tracked = ast.commit(track=loops)
-    assert len(tracked) == len(loops)
-    assert all(node.entity == "ForStmt" for node in tracked)
-    assert "removed" in ast.unparse()
+    with Ast("main.cpp").clone() as w:
+        rows = w.query("fn{FunctionDecl} => loop{ForStmt} ={1}> body{CompoundStmt}",
+                       where=lambda loop: loop.is_outermost())
+        assert rows
+        loops = [row.loop for row in rows]
+        for row in rows:
+            row.body.weave(REPLACE, "{ /* removed */ }")
+        tracked = w.commit(track=loops)
+        assert len(tracked) == len(loops)
+        assert all(node.entity == "ForStmt" and not node.is_stale for node in tracked)
+        assert "removed" in w.unparse()

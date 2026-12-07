@@ -1,174 +1,229 @@
 # Writing Artisan Metaprograms
 
-Artisan is a Python framework for analysing, instrumenting, and rewriting C and
-C++ source code. It uses Clang to parse source into a semantic abstract syntax
-tree (AST), exposes that tree as a graph of Python objects, and provides a query
-language for finding code constructs.
+Artisan is a Python framework for analysing and rewriting C and C++ programs
+(and any other language libclang parses: CUDA, OpenCL, HIP). It uses Clang to
+parse source code into a semantic syntax tree, exposes the tree as a graph of
+Python objects, and provides a query language to find code constructs.
 
-Artisan does **not** mutate Clang's AST in place. This is because correctly
-constructing or repairing a semantic AST would require substantial compiler
-knowledge and would make it easy to produce an internally inconsistent tree.
-Instead, Artisan records source-level instructions on tokens, emits augmented
-source code, and asks Clang to parse that code into a new AST.
-
-The central workflow is:
+Artisan never edits Clang's tree directly. A change is recorded as a text edit
+on the source (an insertion, or a replacement of a range). When you commit,
+Artisan applies the edits, formats the result, and asks Clang to parse it
+again, so the tree is always one Clang produced from real code.
 
 ```text
-C/C++ source
-    |
-    v
-parse with Clang
-    |
-    v
-query semantic AST nodes
-    |
-    v
-annotate tokens with before/after/replace instructions
-    |
-    v
-emit augmented source
-    |
-    v
-reparse with Clang
-    |
-    v
-new semantic AST
+C/C++ files ──parse──▶ original Ast (read-only: query and analyse)
+                            │
+                          clone()  formatted copy in its own folder
+                            ▼
+                        clone Ast ──query──▶ nodes ──weave()──▶ pending edits
+                            ▲                                        │
+                            └───────────── commit() ◀───────────────┘
+                                 apply edits, format, re-parse, write files
+                            │
+                          exec()  build and run; read the trace
+                            ▼
+                        ExecResult (returncode, output, trace)
 ```
 
-This primer introduces the three ideas needed to write useful Artisan
-metaprograms:
+Contents:
 
-1. querying the AST;
-2. instrumenting matched nodes; and
-3. managing the AST lifecycle.
+1. A first metaprogram
+2. Loading code
+3. The tree
+4. Querying
+5. Originals and clones
+6. Weaving
+7. Macros
+8. Pragmas
+9. Running code
+10. Worked example: profiling loops
+11. Pitfalls
+12. Quick reference
+
+---
 
 ## 1. A first metaprogram
 
-Given the following C++ program:
-
 ```cpp
 // main.cpp
-int square(int value)
-{
-    return value * value;
-}
+#define N 16
 
-int main()
-{
-    return square(4);
+int sum(int *x) {
+  int s = 0;
+  for (int i = 0; i < N; i++)
+    s += x[i];
+  return s;
 }
 ```
 
-the following metaprogram prints every function declaration:
-
 ```python
-#!/usr/bin/env artisan
-
-from artisan import *
+from artisan import Ast
+from artisan.weaver import *    # BEFORE, AFTER, BEGIN, END, REPLACE
 
 ast = Ast("main.cpp")
 
-for row in ast.query("fn{FunctionDecl}"):
-    print(row.fn.name, row.fn.location)
+# analysis: the original ast is read-only
+for row in ast.query("loop{ForStmt}"):
+    bound = row.loop.condition.children[1]
+    print(row.loop.location, "runs", bound.value, "times")   # main.cpp:6:3 runs 16 times
+
+# transformation: on a clone
+with ast.clone() as w:
+    loop = w.query("loop{ForStmt}")[0].loop
+    loop.weave(BEFORE, "// hot loop\n")
+    w.commit()
+    print(w.unparse())
 ```
 
-The argument passed to `Ast` is a compiler-like command string. It can contain
-one or more source files, include paths, definitions, and other Clang
-arguments:
+The clone is a copy of the project folder in a temporary directory. It is
+formatted with clang-format, so the loop body above gains braces. When the
+`with` block ends, the folder is deleted.
+
+---
+
+## 2. Loading code
+
+### 2.1 Sources and flags
 
 ```python
-ast = Ast(
-    "src/main.cpp src/algorithm.cpp "
-    "-I include -I third_party/include "
-    "-DENABLE_LOGGING=1 -std=c++17"
-)
+Ast("main.cpp")
+Ast(["fib.cpp", "gcd.cpp"], flags=["-Iinclude", "-DN=4"], std="c++20")
+Ast.from_cmdline("fib.cpp gcd.cpp -Iinclude -DN=4")
 ```
 
-If no command string is supplied, Artisan reads the arguments given to the
-metaprogram:
+| Argument | Meaning |
+|---|---|
+| `sources` | a path or a list of paths |
+| `flags` | compiler flags, as a list. Relative include paths (`-I`, `-isystem`, `-include`, ...) are relative to the current directory |
+| `std` | language standard, e.g. `"c++20"`, `"c11"`. Default: Clang's default for the language (`gnu++17` for C++, `gnu17` for C) |
+| `defaults` | add the flags in `$ARTISAN_CXXFLAGS` (default `True`) |
+| `workdir` | the project folder (default: the folder that contains all sources) |
+
+`Ast.from_cmdline` splits a command line: arguments starting with `-` are
+flags (a flag such as `-I`, `-D` or `-x` takes the next argument as its
+value when written separately); every other argument is a source.
+
+### 2.2 Languages
+
+Clang chooses the language from each file's extension:
+
+| Extension | Language |
+|---|---|
+| `.c`, `.h` | C |
+| `.cpp`, `.cc`, `.hpp`, `.hh` | C++ |
+| `.cu` | CUDA |
+| `.cl` | OpenCL |
+| `.hip` | HIP |
+
+A `.h` source is parsed as C. To parse it as C++, pass `flags=["-x", "c++"]`.
+CUDA, OpenCL and HIP code needs the corresponding toolkit headers and flags
+(for example `--cuda-path` or `-nocudalib` for CUDA).
+
+### 2.3 The environment
+
+Activating the Artisan Conda environment sets:
+
+| Variable | Read by Artisan | Used by builds |
+|---|---|---|
+| `ARTISAN_CXXFLAGS` | yes: default parse flags | yes: compile flags |
+| `ARTISAN_CXX` | no | the compiler (Conda's `clang++`) |
+| `ARTISAN_LDFLAGS` | no | link flags |
+
+`ARTISAN_CXXFLAGS` holds the include paths of the compiler and of the Artisan
+runtime header, so Artisan parses with the same headers the program is built
+with. These flags are added after yours, so your `-I` paths take precedence.
+Use `defaults=False` to leave them out. It is the only variable Artisan reads:
+`ARTISAN_CXX` and `ARTISAN_LDFLAGS` are for build files only (section 9.2).
+
+It also puts two command-line tools on `PATH`:
+
+- `stage <sources> [flags] [--tree] [--view] [--loopback DIR]` parses a
+  program and prints its tree, opens the viewer, or writes the parsed sources
+  back to `DIR` as a round-trip check.
+- `entities [pattern] [-v]` lists the node entities matching a pattern (e.g.
+  `"For*"`); `-v` shows their properties.
+
+### 2.4 Errors
+
+If Clang reports an error, the constructor raises `ParseError`:
 
 ```python
-ast = Ast()
+from artisan import Ast, ParseError
+
+try:
+    ast = Ast("broken.cpp")
+except ParseError as e:
+    print(e.srcname)
+    for d in e.diagnostics:      # "file:line:col: error: message"
+        print(d)
 ```
 
-This makes a metaprogram executable as:
+A missing source raises `FileNotFoundError`. Warnings are ignored.
 
-```console
-./analyse.py main.cpp -I include -DMODE=2
-```
+### 2.5 Progress messages
 
-## 2. The Artisan AST
-
-An `Ast` represents all source files supplied in the command. Each source file
-is represented by a module whose root node has the entity `Module`.
+Artisan is quiet by default. Its messages (loading, cloning, committing) go
+through the standard `logging` logger named `artisan`:
 
 ```python
-ast = Ast("gcd.cpp fib.cpp")
+import artisan
+artisan.verbose()          # print them to stderr
+artisan.verbose(False)     # quiet again
+```
 
-print(len(ast.sources))
+---
+
+## 3. The tree
+
+### 3.1 Sources and modules
+
+An `Ast` holds one or more sources. Each source has a module: the root node of
+its tree, with entity `Module`.
+
+```python
+ast = Ast(["gcd.cpp", "fib.cpp"])
 
 for source in ast.sources:
-    print(source.name)
-    print(source.module)
-    print(len(source.cnodes))
+    print(source.name, len(source.cnodes), source.module.id)
+
+ast.sources[0]            # by position
+ast.sources["gcd.cpp"]    # by name (relative to the workdir)
+ast.module                # the module, when there is exactly one source
 ```
 
-Sources can be accessed by index or by their path relative to the AST working
-directory:
+`source.text` is the source code the tree was parsed from.
+
+### 3.2 Nodes and entities
+
+Every construct is a node (`CNode`):
 
 ```python
-first = ast.sources[0]
-gcd = ast.sources["gcd.cpp"]
+node.id          # integer, unique in this ast
+node.entity      # e.g. "ForStmt"
+node.location    # main.cpp:5:3
+node.range       # the same extent as line/column: main.cpp:5:[3➼12]
+node.tag         # identifier built from file, entity and location
+node.depth       # depth in the tree
+node.spelling    # Clang's spelling (e.g. a declaration's name)
+node.type        # Clang type (clang.cindex.Type) or None
 ```
 
-### 2.1 Nodes and entities
+`ast[id]` returns the node with that id.
 
-Every parsed construct is represented by a `CNode`. A node has a concrete
-entity derived from its Clang cursor kind:
+Entities form a hierarchy. A `ForStmt` is also a `loop`, a `stmt` and a
+`node`:
 
 ```python
-node.entity       # for example, "ForStmt"
-node.id           # integer identifier in this AST
-node.tag          # human-readable source/entity/location identifier
-node.location     # source, line, and column
-node.range        # complete source extent
-node.depth        # depth in the containment tree
+node.ancestry           # ['ForStmt', 'loop', 'stmt', 'node']
+node.isentity("loop")   # True
 ```
 
-Entities form a hierarchy. For example, a `ForStmt` is also a `loop`, a
-`stmt`, and a `node`:
+Concrete entities are Clang's cursor kinds in CamelCase (`FunctionDecl`,
+`VarDecl`, `ForStmt`, `IfStmt`, `CallExpr`, `DeclRefExpr`, `BinaryOperator`,
+...). The high-level entities are `decl`, `stmt`, `expr`, `loop`, `op` and
+`node`.
 
-```python
-print(node.ancestry)
-
-if node.isentity("loop"):
-    print("This node is a loop")
-```
-
-Concrete entity names begin with a capital letter, such as:
-
-- `FunctionDecl`
-- `ParmDecl`
-- `VarDecl`
-- `ForStmt`
-- `WhileStmt`
-- `IfStmt`
-- `CallExpr`
-- `DeclRefExpr`
-- `BinaryOperator`
-
-Useful high-level entities include:
-
-- `decl`: any declaration;
-- `stmt`: any statement;
-- `expr`: any expression;
-- `loop`: a `for`, `while`, or `do` loop; and
-- `node`: any AST node.
-
-### 2.2 Tree navigation
-
-The graph edges created by Artisan describe AST containment. Nodes provide
-convenient navigation properties:
+### 3.3 Navigation
 
 ```python
 node.parent
@@ -177,1159 +232,813 @@ node.num_children
 node.child(0)
 node.ancestors
 node.descendants
+node.is_outermost()     # no ancestor of the same entity
+node.is_innermost()     # no descendant of the same entity
+
+ast.tree()              # print the whole tree
+node.tree(depth=2)      # print a subtree
 ```
 
-The complete tree can be printed with:
+The tree describes containment, not control flow or data flow.
+
+Two helpers find the context of a node, for weaving:
 
 ```python
-ast.tree()
+node.enclosing_stmt     # the node if it is a statement, else its nearest statement ancestor
+node.enclosing_block    # the node if it is a { } block, else its nearest block ancestor
 ```
 
-or, for one subtree:
+Both return `None` when there is none (for example, a global declaration has
+no enclosing block).
+
+### 3.4 Construct-specific properties
+
+| Entity | Properties |
+|---|---|
+| declarations | `name`, `is_local`, `is_global` |
+| `FunctionDecl` | `signature` (`.rettype`, `.params`), `body` (`None` without a definition) |
+| `CallExpr` | `name`, `args`, `is_operator` |
+| `ForStmt` | `init`, `condition`, `increment`, `body` |
+| `WhileStmt`, `DoStmt` | `condition`, `body` |
+| `IfStmt` | `condition`, `body`, `elsebody` |
+| `DeclRefExpr` | `name`, `decl`, `shape`, `access` (`.is_used`, `.is_def`) |
+| operators | `symbol` |
+
+### 3.5 Statements and extents
+
+A node covers a range of its module's text: `node.start` and `node.end` are
+byte offsets. One rule decides where a node ends:
+
+> A node that is a **statement** (an element of a `{ }` block, of the file,
+> of a namespace or of a record, or the body of a loop, `if` or `switch`)
+> includes its trailing `;`. Any other node covers exactly its Clang extent.
+
+`node.is_stmt` tells which case applies. For example, in `s = g(n) + 1;`, the
+assignment is a statement and covers `s = g(n) + 1;`, while the call `g(n)` is
+an expression and covers `g(n)`.
+
+Clang has no separate node for an expression statement: the expression itself
+is the statement.
+
+`node.range` is the same extent written as line and column (the end column is
+just past the last character), for people to read: `tree()` and the viewer
+show it. `node.start`/`node.end` and `node.range` always agree. A node inside
+a macro expansion covers the macro use (section 7.2).
+
+### 3.6 Source text and tokens
 
 ```python
-node.tree()
+node.unparse()              # the node's source text, exactly as written
+node.unparse(align=True)    # formatted with clang-format
+ast.unparse()               # all sources
+
+for t in node.tokens:       # Clang tokens of the node's text
+    print(t.kind, t.spelling)
 ```
 
-The containment graph should not be confused with a control-flow or data-flow
-graph. Query paths describe syntactic ancestry in the parsed AST.
+`unparse` slices the original text, so comments and spacing are kept.
 
-### 2.3 Construct-specific interfaces
+### 3.7 Macros
 
-Some entities expose properties that interpret their child structure.
+Clang expands every macro while parsing, so the tree is the code the compiler
+sees. `node.macro` names the macro a node comes from, `node.is_macro_use`
+marks the node that stands for a macro use, and `node.value` evaluates
+constants such as `N`. Section 7 covers macros in full.
 
-Functions:
+### 3.8 Property maps
+
+The ast is a heterograph `HGraph`, so arbitrary data can be attached to the
+graph, nodes and edges:
 
 ```python
-function.name
-function.signature
-function.body       # None when there is no definition
+ast.pmap["experiment"] = "baseline"
+ast.pmap[node.id]["cost"] = 12
+ast.pmap[(parent.id, child.id)]["kind"] = "body"
 ```
 
-Function calls:
+---
+
+## 4. Querying
+
+A query matches a pattern of nodes and returns a table: one column per
+identifier in the pattern, one row per match.
+
+### 4.1 Matching one entity
 
 ```python
-call.name
-call.args
-call.is_operator
-```
-
-Loops:
-
-```python
-loop.condition
-loop.body
-
-# ForStmt only
-loop.init
-loop.increment
-```
-
-Conditionals:
-
-```python
-if_statement.condition
-if_statement.body
-if_statement.elsebody
-```
-
-References:
-
-```python
-reference.name
-reference.decl
-reference.type
-reference.shape
-reference.access
-```
-
-These properties are preferable to depending directly on numeric child
-positions. They are available only on the corresponding entities, and some
-semantic properties, such as reference access classification, are necessarily
-conservative.
-
-### 2.4 Source and tokens
-
-Every node can emit the source corresponding to its token range:
-
-```python
-print(node.unparse())
-```
-
-Its Clang tokens are also available:
-
-```python
-for token in node.tokens:
-    print(token.kind, token.spelling, token.location)
-```
-
-Token access is useful when a transformation depends on punctuation or exact
-source spelling rather than only on AST structure.
-
-## 3. Querying
-
-The query language finds patterns in the AST containment graph. A query returns
-a table-like result set. Each identifier in the query becomes a named column
-in every result row.
-
-### 3.1 Matching one entity
-
-Find every `for` loop:
-
-```python
-results = ast.query("loop{ForStmt}")
-
-for row in results:
+for row in ast.query("loop{ForStmt}"):
     print(row.loop.location)
 ```
 
-The name before the braces is an arbitrary result identifier. These queries
-are equivalent except for the result-column name:
+The name before the braces is the column name. Without braces, the entity is
+`node` (every node). High-level entities work too:
 
 ```python
-ast.query("loop{ForStmt}")
-ast.query("candidate{ForStmt}")
+ast.query("l{loop}")        # for, while and do loops
+ast.query("d{decl}")        # declarations
 ```
 
-If no entity is specified, `node` is assumed:
+### 4.2 Ancestry
+
+`=>` means "is an ancestor of", at any depth:
 
 ```python
-ast.query("item")
-ast.query("item{node}")
+ast.query("fn{FunctionDecl} => loop{ForStmt}")
+ast.query("fn{FunctionDecl} => outer{ForStmt} => inner{ForStmt}")
 ```
 
-Queries can use a high-level entity:
+The second query returns every combination of nested loops.
+
+### 4.3 Distance
+
+A distance constrains the difference in depth:
 
 ```python
-ast.query("loop{loop}")  # for, while, and do loops
-ast.query("decl{decl}")  # all declarations
-ast.query("expr{expr}")  # all expressions
+ast.query("fn{FunctionDecl} ={1}> body{CompoundStmt}")   # exactly 1 (direct child)
+ast.query("outer{ForStmt} ={2}> inner{ForStmt}")         # exactly 2
+ast.query("a{node} ={1,3}> b{node}")                     # between 1 and 3
 ```
 
-### 3.2 Matching structural relationships
+### 4.4 Predicates
 
-The `=>` operator means “is an ancestor of”:
+`where` filters matches with a Python function. Its parameter names select the
+columns it receives:
 
 ```python
-results = ast.query(
-    "fn{FunctionDecl} => loop{ForStmt}"
-)
-
-for row in results:
-    print(row.fn.name, row.loop.location)
+ast.query("fn{FunctionDecl} => loop{loop}",
+          where=lambda fn, loop: fn.name == "compute" and loop.is_outermost())
 ```
 
-The two matched nodes do not have to be immediate parent and child. A
-`FunctionDecl` can match a loop at any depth beneath it.
-
-Longer patterns describe longer ancestry paths:
+### 4.5 Alternatives
 
 ```python
-results = ast.query(
-    "fn{FunctionDecl} => outer{ForStmt} => inner{ForStmt}"
-)
+for row in ast.query("(e{expr}|d{decl})"):
+    if row.e is not None: ...
+    if row.d is not None: ...
 ```
 
-This returns combinations of nested loops, not merely one result per outer
-loop.
+Cells of the alternative that did not match are `None`.
 
-### 3.3 Constraining distance
+### 4.6 Scoped queries
 
-An edge can constrain the difference in AST depth:
+`node.query(...)` searches the node's subtree only. Two options constrain
+depth relative to that node: `fd` for the first identifier, and `<name>d` for
+the identifier `<name>`. Each takes a distance or a `(min, max)` pair, where
+`None` means unbounded:
 
 ```python
-# Exactly one level: immediate parent and child.
-ast.query("fn{FunctionDecl} ={1}> body{CompoundStmt}")
-
-# Exactly two levels.
-ast.query("outer{ForStmt} ={2}> inner{ForStmt}")
-
-# Between one and three levels, inclusive.
-ast.query("ancestor{node} ={1,3}> descendant{node}")
+fn.query("c{node}", fd=1)                  # direct children
+fn.query("c{node}", fd=(0, 1))             # the function and its children
+fn.query("f=>g=>h", fd=0, gd=(None, 2))    # g at most 2 below fn
 ```
 
-Distance measures AST containment depth, not source lines or runtime execution
-distance.
-
-### 3.4 Semantic predicates with `where`
-
-Structural matching can be refined with a Python predicate:
+### 4.7 Result sets
 
 ```python
-results = ast.query(
-    "fn{FunctionDecl}",
-    where=lambda fn: fn.name == "compute"
-)
+results = ast.query("fn{FunctionDecl} => loop{loop}")
+print(results)            # a table
+len(results); results[0]
+
+results.apply(RSet.distinct, target="fn")            # one row per function
+results.apply(RSet.distinct, target=["src", "fn"])
+results.apply(RSet.disjoint, target="loop")          # rows whose loops do not overlap
 ```
 
-Predicate parameter names are matched to query identifiers. A predicate needs
-to name only the columns it uses:
+`RSet.disjoint` is useful before replacing nested constructs, since a
+replacement may not overlap another edit (section 6.6).
+
+---
+
+## 5. Originals and clones
+
+### 5.1 Two kinds of ast
+
+| | Original | Clone |
+|---|---|---|
+| Created by | `Ast(...)`, `Ast.from_cmdline(...)` | `ast.clone()`, `Ast.open(dir)` |
+| Files | your files, never written | its own folder |
+| Query and analyse | yes | yes |
+| Weave and commit | no (`WeaveError`) | yes |
+| `exec()` | no | yes |
+
+An original is the in-memory tree of your files as they were when loaded.
+Later edits to the files on disk are not picked up.
+
+### 5.2 Cloning
 
 ```python
-results = ast.query(
-    "fn{FunctionDecl} => loop{loop}",
-    where=lambda fn, loop:
-        fn.name == "compute" and loop.is_outermost()
-)
+with ast.clone() as w:                 # temporary folder, deleted at the end
+    ...
+
+with ast.clone("build/v1", keep=True) as w:   # a named folder, kept
+    ...
+w = Ast.open("build/v1")               # reopen a kept clone (editable, kept)
 ```
 
-A predicate can inspect any node property or run another query:
+`clone(name=None, *, keep=False, overwrite=False)`:
+
+- copies the whole workdir (headers, makefiles, data files) to `name`, or to
+  a new temporary folder;
+- formats every source with clang-format, adding braces to every `if`,
+  `else`, `for`, `while` and `do` body (pragma lines are kept as written);
+- updates include paths that point inside the workdir to the new folder;
+- raises `FileExistsError` if `name` exists, unless `overwrite=True`;
+- raises `StateError` if the ast has uncommitted changes.
+
+Because the clone is formatted, its line numbers differ from the original's.
+Query the clone, rather than reusing nodes of the original.
+
+A clone of a clone works the same way, which is how you keep a version while
+continuing to change another (section 5.4).
+
+A clone stores its sources and flags in `.artisan/ast.json`, which is how
+`Ast.open` rebuilds it.
+
+### 5.3 Ending a clone
+
+- At the end of a `with` block, a clone made with `keep=False` deletes its
+  folder.
+- `w.discard()` deletes a clone's folder at any time.
+- `w.export("out")` copies the clone's folder (without `.artisan/`) to `out`,
+  for example to keep a result from a temporary clone. `export` also works on
+  originals.
+
+### 5.4 Backtracking
 
 ```python
-results = ast.query(
-    "loop{ForStmt}",
-    where=lambda loop:
-        loop.body.isentity("CompoundStmt")
-        and len(loop.body.children) == 1
-)
+with ast.clone() as v1:
+    ...; v1.commit()
+    with v1.clone() as v2:      # a copy of version 1
+        ...; v2.commit()
+    # v1 is unchanged here
 ```
 
-### 3.5 Alternatives
+---
 
-The `|` operator matches alternatives:
+## 6. Weaving
+
+### 6.1 The weave method
 
 ```python
-results = ast.query(
-    "(expression{expr}|declaration{decl})"
-)
+node.weave(pos, code)
 ```
 
-Because an alternative does not populate every column, unmatched cells are
-`None`:
+The position comes first. The positions live in `artisan.weaver`:
+
+| `pos` | Where the code goes |
+|---|---|
+| `BEFORE` | just before the node |
+| `AFTER` | just after the node (after its `;` if it is a statement) |
+| `BEGIN` | just inside the node's `{` |
+| `END` | just inside the node's `}` |
+| `REPLACE` | instead of the node; `""` removes it |
+
+Import them in whichever way reads best:
 
 ```python
-for row in results:
-    if row.expression is not None:
-        print("expression", row.expression.location)
+from artisan.weaver import *            # BEFORE, AFTER, BEGIN, END, REPLACE
+n.weave(BEGIN, "count++;")
 
-    if row.declaration is not None:
-        print("declaration", row.declaration.location)
+import artisan.weaver as weaver         # if the names clash with yours
+n.weave(weaver.BEGIN, "count++;")
+
+from artisan.weaver import BEGIN, END   # only the ones you need
+n.weave(END, "count++;")
 ```
 
-### 3.6 Scoped queries
+The positions are members of `Weave`, a `StrEnum` exported by `artisan`, so
+`BEGIN == "begin"` and a plain string works too: `n.weave("begin", ...)`.
+`from artisan import *` brings in `Weave` but not the bare names. An unknown
+position raises `WeaveError`.
 
-Calling `query` on an AST searches all its modules. Calling it on a node limits
-the search to that node's subtree:
+```cpp
+  /* before */
+  for (...)
+  { /* begin */
+    ...
+    /* end */ }
+  /* after */
+```
+
+`BEGIN` and `END` work on a `{ }` block, and on a node whose body is a block:
+a function definition or a loop. On an `if`, use `.body` or `.elsebody`.
+
+Weaving the module inserts at the start (`BEFORE`) or end (`AFTER`) of the
+file.
+
+### 6.2 Statements and expressions
+
+`AFTER` always means right after **this** node:
+
+```cpp
+s = g(n) + 1;
+```
 
 ```python
-function = ast.query(
-    "fn{FunctionDecl}",
-    where=lambda fn: fn.name == "compute"
-)[0].fn
-
-loops_in_compute = function.query("loop{loop}")
+call.weave(AFTER, "/*A*/")                      # s = g(n)/*A*/ + 1;
+call.enclosing_stmt.weave(AFTER, " log();")     # s = g(n) + 1; log();
 ```
 
-The optional `fd` argument constrains the distance between the query root and
-the first result node:
+Use `enclosing_stmt` to place a statement around the statement that contains
+an expression, and `enclosing_block` to reach the surrounding block:
 
 ```python
-# Direct children only.
-function.query("child{node}", fd=1)
-
-# The function and its direct children.
-function.query("item{node}", fd=(0, 1))
+call.enclosing_block.weave(BEGIN, "double t0 = now();\n")
 ```
 
-The optional `gd` argument constrains the distance from the query root to all
-matched nodes:
+### 6.3 Pending edits
+
+Weaves are pending until you commit:
 
 ```python
-function.query(
-    "a{node} => b{node} => c{node}",
-    fd=0,
-    gd=(None, 2)
-)
+w.has_changes                  # True
+node.unparse(changes=True)     # preview a node with pending edits
+w.unparse(changes=True)        # preview all sources
+w.reset()                      # discard pending edits
 ```
 
-### 3.7 Result-set operations
+`unparse(replace={node: code})` previews a replacement without weaving it.
 
-Query results behave as tables:
+### 6.4 Commit
 
 ```python
-print(results)
-print(len(results))
-
-first = results[0]
-
-for row in results:
-    print(row.fn)
+w.commit()
 ```
 
-`RSet.distinct` removes duplicate values in selected columns. For example,
-find each function containing at least one loop:
+For every changed source, `commit` applies the edits, formats the result with
+clang-format, parses it, and writes the file. Every source is parsed before
+any file is written or any tree replaced: if a source fails to parse,
+`ParseError` is raised and nothing changes, including the pending edits.
+
+Woven code does not need to be indented: the formatter does it.
+
+### 6.5 Nodes after a commit
+
+A commit replaces the changed sources' trees. Nodes queried before it are
+**stale**: weaving or unparsing them raises `StateError`. Query again, or ask
+the commit to follow the nodes you need:
 
 ```python
-matches = ast.query(
-    "fn{FunctionDecl} => loop{loop}"
-)
-
-functions = matches.apply(
-    RSet.distinct,
-    target="fn"
-)
+loops = [r.l for r in w.query("l{ForStmt}")]
+...weave...
+loops = w.commit(track=loops)      # the same loops in the new tree, in order
 ```
 
-Multiple columns can form the distinct key:
+Tracking uses the exact positions of the edits and of the formatter's
+changes. A tracked node that a replacement removes or cuts through raises
+`WeaveError` (before anything is committed).
+
+### 6.6 Conflicts
+
+- Several insertions at the same position are kept in call order.
+- A `REPLACE` may not overlap another edit: replacing a node twice, replacing
+  a node that contains a weave, or weaving inside a replaced node raises
+  `WeaveError` immediately.
+- Weaving inside a macro expansion raises `WeaveError` (section 7.6).
+
+To replace nested constructs, use `RSet.disjoint` to pick non-overlapping
+rows, commit, and query again.
+
+---
+
+## 7. Macros
+
+### 7.1 The tree is the expanded code
+
+Artisan does not preprocess the code itself: Clang does, as a compiler would.
+Before the tree is built, every macro is expanded, `#include`s are read, and
+only the active branch of each `#if`/`#ifdef` is kept. So the tree is exactly
+what the compiler compiles, and your flags decide what that is (section 2.1):
 
 ```python
-unique = matches.apply(
-    RSet.distinct,
-    target=["src", "fn"]
-)
+Ast("main.cpp", flags=["-Iinclude"])                  # TILE from include/config.h
+Ast("main.cpp", flags=["-Iinclude", "-DTILE=16"])     # TILE = 16
+Ast("main.cpp", flags=["-Iinclude", "-DFAST"])        # the '#ifdef FAST' branch
 ```
 
-`RSet.disjoint` selects rows whose target nodes do not overlap in source
-tokens:
+Code in an inactive branch is not in the tree. A missing header or macro is a
+`ParseError`, as it would be for the compiler.
 
-```python
-safe_wave = matches.apply(
-    RSet.disjoint,
-    target="loop"
-)
-```
+### 7.2 Structure versus text
 
-This is particularly important for structural transformations of nested code.
+The tree and the text tell two different stories:
 
-## 4. Instrumentation
-
-Instrumentation attaches emission instructions to tokens belonging to a node.
-It does not mutate the node, its Clang cursor, or the containment graph.
-
-Conceptually, the available positions are:
+- **Structure** comes from the expansion. With
+  `#define SQUARE(x) ((x) * (x))`, the statement `s += SQUARE(x[i]);` is in
+  the tree as `s += ((x[i]) * (x[i]));`: a multiplication, two array accesses
+  and the references to `x` and `i` are all real nodes. You can query and
+  traverse them like any other code.
+- **Text** comes from the file. The file contains `SQUARE(x[i])`, never
+  `((x[i]) * (x[i]))`, so `unparse()` returns the code as written.
 
 ```text
-before
-<NODE
-{
-    begin
+CompoundAssignmentOperator      s += SQUARE(x[i]);      unparse()
+├─ DeclRefExpr  s               s
+└─ ParenExpr                    SQUARE(x[i])            ← the macro use
+   └─ BinaryOperator  *         SQUARE(x[i])            ┐
+      ├─ ParenExpr              SQUARE(x[i])            │ inside the
+      │  └─ ArraySubscriptExpr  SQUARE(x[i])            │ expansion:
+      │     ├─ DeclRefExpr  x   SQUARE(x[i])            │ no text of
+      │     └─ DeclRefExpr  i   SQUARE(x[i])            │ their own
+      └─ ParenExpr ...          SQUARE(x[i])            ┘
+```
 
-    ...original contents...
+Nodes inside an expansion have no text of their own, so they all unparse as
+the macro use. Artisan cannot print the expanded code; to see what a macro
+computes, walk its nodes, or use `node.value` for a constant (section 7.4).
 
-    end
+### 7.3 Macro nodes
+
+Two properties describe where a node comes from:
+
+| Node | `node.macro` | `node.is_macro_use` |
+|---|---|---|
+| plain code (`s`, `3`, `K`) | `None` | `False` |
+| the macro use (`SQUARE(x[i])`) | `'SQUARE'` | `True` |
+| inside the expansion (`x[i]`, `*`) | `'SQUARE'` | `False` |
+
+`node.macro` is the name of the macro the node was expanded from.
+`node.is_macro_use` is true for one node per macro use: the one that stands
+for the whole use. Find every macro use in the code with:
+
+```python
+for row in ast.query("n{node}", where=lambda n: n.is_macro_use):
+    print(row.n.macro, row.n.unparse(), row.n.value)
+```
+
+`ast.find(source, line, column)` on any position within a macro use returns
+the macro use.
+
+A use of a macro defined in terms of another (`#define M (N * 2 + 1)`) is a
+single use of `M`: the `N` inside it belongs to `M`'s expansion.
+
+### 7.4 Values
+
+`node.value` evaluates a constant expression at compile time, through macros:
+
+```cpp
+#define N 8
+#define M (N * 2 + 1)
+constexpr int K = 5;
+for (int i = 0; i < N; i++) ...      // bound: unparse 'N', value 8,  macro 'N'
+for (int j = 0; j < M; j++) ...      // bound: unparse 'M', value 17, macro 'M'
+for (int k = 0; k < K; k++) ...      // bound: unparse 'K', value 5,  macro None
+for (int l = 0; l < 3; l++) ...      // bound: unparse '3', value 3,  macro None
+for (int m = 0; m < n; m++) ...      // bound: unparse 'n', value None
+```
+
+It works for integers, floats and strings: literals, macros, `constexpr` and
+`const` variables, `sizeof`. It is `None` when the value is not known at
+compile time, or when the expression is not a constant (e.g. `SQUARE(x[i])`).
+On a `VarDecl` it evaluates the initializer.
+
+### 7.5 Definitions and uses
+
+Preprocessing lines appear as nodes under the module (not inside functions):
+
+| Entity | For | `unparse()` |
+|---|---|---|
+| `MacroDefinition` | each `#define` in the file | `N 8` |
+| `MacroInstantiation` | each macro use in the file | `SQUARE(x[i])` |
+| `InclusionDirective` | each `#include` | `#include "config.h"` |
+
+Use `node.spelling` for the macro's name. Only definitions in the source file
+are listed; a macro defined in a header or by `-D` has uses but no
+`MacroDefinition`. These records are not linked to the code they expand to:
+to work with the code, use `is_macro_use`.
+
+### 7.6 Weaving and macros
+
+| Weave | Allowed | Effect |
+|---|---|---|
+| around or replacing a macro use | yes | changes the text at the use: `use.weave(REPLACE, "16")` |
+| on a statement containing a macro use | yes | the statement's text includes the use |
+| on a node inside an expansion | no: `WeaveError` | it has no text to weave |
+| replacing a `MacroDefinition` | yes | changes the macro for every use |
+| a new `#define` | yes | weave it as code, e.g. `module.weave(BEFORE, "#define SCALE 2\n")` |
+
+```python
+import artisan.weaver as weaver
+
+with ast.clone() as w:
+    uses = {r.n.macro: r.n for r in w.query("n{node}", where=lambda n: n.is_macro_use)}
+    uses["SQUARE"].weave(weaver.REPLACE, "(x[i] * x[i])")      # expand by hand
+    n_def = next(r.d for r in w.query("d{MacroDefinition}") if r.d.spelling == "N")
+    n_def.weave(weaver.REPLACE, "N 16")                         # every use of N follows
+    w.commit()
+    # after the commit: N is 16 and M is 33
+```
+
+A `MacroDefinition`'s text starts at the name (`N 8`), after `#define`.
+
+### 7.7 Summary
+
+- The tree is the expanded code: what the compiler compiles with your flags.
+- Structure can be queried and traversed through macros; text is as written.
+- Artisan cannot print expanded code: walk the nodes, or use `node.value`.
+- `node.macro` says where a node comes from; `node.is_macro_use` marks the
+  node you can weave.
+
+See `examples/intermediate/macros/`.
+
+---
+
+## 8. Pragmas
+
+### 8.1 Collecting
+
+Artisan collects every `#pragma` from the source, including pragmas Clang
+does not know, such as `#pragma HLS ...`:
+
+```python
+for p in ast.pragmas:
+    p.text      # '#pragma HLS PIPELINE II=1' (exact source text)
+    p.words     # ['HLS', 'PIPELINE', 'II', '=', '1']
+    p.line
+```
+
+### 8.2 Where a pragma applies
+
+Compilers use different conventions: OpenMP and `#pragma unroll` apply to the
+next statement; Vitis HLS pragmas apply to the loop or function whose body
+contains them. Artisan records both positions and leaves the meaning to you:
+
+```cpp
+void f() {                  // function F
+  #pragma omp parallel for  // p1
+  for (...) {               // loop L
+    #pragma HLS PIPELINE    // p2
+    a[i] = b[i];            // statement S
+  }
 }
-NODE>
-after
 ```
 
-Replacement, sometimes described as “around” instrumentation, replaces the
-node's complete token range.
+| | `p.next` | `p.scope` |
+|---|---|---|
+| p1 | `L` | `F` |
+| p2 | `S` | `L` |
 
-### 4.1 Inserting code
+- `p.next`: the statement or declaration that follows the pragma in the same
+  block (`None` if there is none). Consecutive pragmas share the same `next`.
+- `p.scope`: the node whose block contains the pragma: a function, loop,
+  `if`, record or namespace, a bare `{ }` block, or the module.
+
+Nodes give the same links from the other side, in source order:
 
 ```python
-node.instrument(
-    Action.before,
-    code="// emitted before the node\n"
-)
-
-node.instrument(
-    Action.after,
-    code="\n// emitted after the node"
-)
+L.pragmas          # [p1]: pragmas whose next is L   (OpenMP style)
+L.inner_pragmas    # [p2]: pragmas whose scope is L  (HLS style)
+module.inner_pragmas   # file-level pragmas
 ```
 
-For constructs containing braces:
+### 8.3 Weaving pragmas
+
+Pragmas are woven like nodes, with `BEFORE`, `AFTER` or `REPLACE`:
 
 ```python
-function.instrument(
-    Action.begin,
-    code='printf("entering function\\n");'
-)
+from artisan.weaver import REPLACE
 
-function.instrument(
-    Action.end,
-    code='printf("leaving function\\n");'
-)
+with ast.clone() as w:
+    for p in w.pragmas:
+        if p.words[:2] == ["HLS", "PIPELINE"]:
+            p.weave(REPLACE, "#pragma HLS PIPELINE II=2")
+        elif p.words[0] == "debug":
+            p.weave(REPLACE, "")
+    w.commit()
 ```
 
-`Action.begin` inserts after the first `{` token in the node.
-`Action.end` inserts before the last `}` token. They therefore require a
-braced construct.
+A pragma runs to the end of its line, so code woven `AFTER` it should start
+with a newline. New pragmas are woven as code, e.g.
+`loop.weave(BEFORE, "#pragma HLS UNROLL\n")`.
 
-### 4.2 Replacing code
+---
 
-Replace an entire node:
+## 9. Running code
+
+### 9.1 exec
 
 ```python
-statement.instrument(
-    Action.replace,
-    code="result = fallback();"
-)
+result = w.exec()                       # make -f artisan.make
+result = w.exec("make -f artisan.make run")
+result = w.exec(["./run.sh", "--fast"], env={"N": 4}, timeout=60, echo=False)
 ```
 
-Internally, Artisan replaces the first token and ignores the remaining tokens
-in the node's range.
-
-### 4.3 Handling semicolons
-
-The semicolon terminating a statement is not always included in the Clang
-cursor's token range. `Action.remove_semicolon` handles the adjacent module
-token:
-
-```python
-statement.instrument(
-    Action.remove_semicolon,
-    verify=False
-)
-```
-
-This is useful when wrapping an unbraced statement:
-
-```python
-body.instrument(Action.before, code="{")
-body.instrument(Action.after, code=";\n}")
-body.instrument(Action.remove_semicolon, verify=False)
-```
-
-### 4.4 Previewing annotations
-
-Annotations are initially pending:
-
-```python
-print(node.unparse())               # current parsed source
-print(node.unparse(changes=True))   # source with pending annotations
-print(ast.unparse(changes=True))    # preview all modules
-```
-
-Previewing does not change the AST and does not write any files.
-
-### 4.5 Committing annotations
-
-`commit()` materialises the annotations:
-
-```python
-ast.commit()
-```
-
-For every changed module, Artisan:
-
-1. emits source with the pending token annotations;
-2. optionally formats and preprocesses it;
-3. removes that module's old nodes;
-4. asks Clang to parse the emitted source;
-5. builds new `CNode` objects and containment edges; and
-6. clears the committed annotations.
-
-After the commit, ordinary unparsing includes the change:
-
-```python
-print(ast.unparse())
-```
-
-### 4.6 Node references become stale
-
-A commit replaces all nodes in each changed module. Python references obtained
-before the commit refer to the old AST:
-
-```python
-loop = ast.query("loop{ForStmt}")[0].loop
-
-loop.instrument(Action.before, code="// loop\n")
-ast.commit()
-
-# Do not continue using `loop`; query its replacement.
-loop = ast.query("loop{ForStmt}")[0].loop
-```
-
-Requerying is the simplest and safest approach.
-
-When specific identities must survive a transformation, an aligned AST can
-track nodes:
-
-```python
-old_loops = [
-    row.loop
-    for row in ast.query("loop{loop}")
-]
-
-new_loops = ast.commit(track=old_loops)
-```
-
-Tracking maps old source locations through the emitted source and performs an
-entity/location integrity check. It cannot track a node that the
-transformation destroys, and it requires an aligned AST.
-
-### 4.7 Overlapping transformations
-
-Nested constructs often cover overlapping token ranges. Structural
-transformations should therefore be performed in disjoint waves:
-
-```python
-wave_number = 1
-
-while True:
-    matches = ast.query(
-        "loop{loop}",
-        where=lambda loop:
-            not loop.body.isentity("CompoundStmt")
-    )
-
-    if not matches:
-        break
-
-    wave = matches.apply(
-        RSet.disjoint,
-        target="loop"
-    )
-
-    print("wave", wave_number)
-
-    for row in wave:
-        body = row.loop.body
-        body.instrument(Action.before, code="{")
-        body.instrument(Action.after, code=";\n}")
-        body.instrument(
-            Action.remove_semicolon,
-            verify=False
-        )
-
-    ast.commit()
-    wave_number += 1
-```
-
-Each commit creates a new legal AST. The next query then sees the newly created
-`CompoundStmt` nodes. This query-transform-commit loop is a common Artisan
-pattern.
-
-### 4.8 Pragmas and attributes
-
-Artisan can associate preprocessor pragmas with AST constructs:
-
-```python
-def pragma_rule(pragma):
-    if pragma[0:2] == ["artisan", "loop"]:
-        return "loop"
-
-    if pragma[0:2] == ["artisan", "function"]:
-        return "FunctionDecl"
-
-    return None
-
-ast.parse_pragmas(rules=[pragma_rule])
-```
-
-`Action.pragmas` can keep, remove, or replace matched pragmas:
-
-```python
-def rewrite_pragma(pragma):
-    if pragma[0:2] == ["artisan", "loop"]:
-        return "#pragma HLS pipeline"
-
-    return True
-
-module.instrument(
-    Action.pragmas,
-    fn=rewrite_pragma
-)
-```
-
-C++ attributes can similarly be parsed and rewritten:
-
-```python
-ast.parse_attributes()
-
-annotated = ast.query(
-    "item{node}",
-    where=lambda item: item.attributes is not None
-)
-
-for row in annotated:
-    print(row.item.attributes)
-```
-
-## 5. The AST lifecycle
-
-Artisan separates four forms of state:
-
-- source files in a working directory;
-- the currently parsed AST;
-- pending token annotations; and
-- disposable project clones.
-
-Understanding which operation changes which state prevents most lifecycle
-errors.
-
-### 5.1 Original and cloned ASTs
-
-For read-only analysis, parse the original source directly:
-
-```python
-ast = Ast("main.cpp")
-results = ast.query("decl{decl}")
-```
-
-For transformations, work on a clone:
-
-```python
-original = Ast("main.cpp")
-working = original.clone()
-```
-
-The original AST is non-discardable. A clone is disposable and can be written,
-executed, versioned, or removed without touching the original project.
-
-If the original only exists to create a working clone, avoid parsing it:
-
-```python
-working = Ast(
-    "main.cpp",
-    parse=False
-).clone()
-```
-
-The unparsed `Ast` locates the sources. `clone()` copies and, by default,
-aligns them, then parses the clone.
-
-### 5.2 Lifecycle operations
-
-| Operation | Pending annotations | Parsed AST | Working files |
-| --- | --- | --- | --- |
-| `instrument()` | Adds annotations | Unchanged | Unchanged |
-| `unparse(changes=True)` | Previews them | Unchanged | Unchanged |
-| `reset()` | Clears them | Unchanged | Unchanged |
-| `commit()` | Applies and clears them | Reparsed | Unchanged |
-| `sync()` | Retained, or applied with `commit=True` | Unchanged, or reparsed | Updated |
-| `clone(changes=...)` | Choice is explicit | Creates a new AST | Creates a new tree |
-| `export_to()` | Choice is explicit | Creates no useful working AST | Creates an output tree |
-| `exec()` | Normally requires none | Unchanged | Builds/runs current files |
-| `discard()` | Irrelevant | Clone becomes invalid | Clone is deleted |
-
-`commit()` updates the semantic AST but does not update the files in its
-working directory. `sync()` writes the current emitted AST to those files.
-
-### 5.3 Pending changes
-
-The state of staged instrumentation is available as:
-
-```python
-if ast.has_changes:
-    print("The AST has pending annotations")
-```
-
-Pending annotations can be discarded without reparsing:
-
-```python
-ast.reset()
-```
-
-If an AST has pending changes, cloning requires an explicit decision:
-
-```python
-# Clone the currently parsed version.
-copy_without_changes = ast.clone(changes=False)
-
-# Emit pending annotations into the clone.
-copy_with_changes = ast.clone(changes=True)
-```
-
-This prevents an accidental choice between two different program versions.
-
-### 5.4 Synchronising files
-
-Only a disposable AST can be synchronised:
-
-```python
-working.sync()
-```
-
-If annotations are pending, state whether to commit them:
-
-```python
-working.sync(commit=True)   # commit/reparse, clear annotations, then write
-working.sync(commit=False)  # emit annotations without reparsing the AST
-```
-
-With `commit=False`, the annotated source is written to disk, but the parsed
-AST and its pending annotations are retained. The AST and working files
-therefore represent different lifecycle states. Use this deliberately;
-`commit=True` is normally the safer choice when further AST work will follow.
-
-The usual transformation sequence is:
-
-```python
-working = Ast(
-    "main.cpp",
-    parse=False
-).clone()
-
-# Query and instrument.
-
-working.commit()
-
-# Requery if more AST work is required.
-
-working.sync()
-```
-
-or, more compactly:
-
-```python
-# Query and instrument.
-working.sync(commit=True)
-```
-
-### 5.5 Cloning and backtracking
-
-Clones make alternative transformations inexpensive to express:
-
-```python
-base = Ast("main.cpp").clone()
-
-# Transform and commit a first version.
-version_a = base.clone()
-
-# Continue transforming base independently.
-version_b = base.clone()
-```
-
-A clone can also include pending annotations and track selected nodes:
-
-```python
-old_function = ast.query(
-    "fn{FunctionDecl}",
-    where=lambda fn: fn.name == "compute"
-)[0].fn
-
-new_ast, tracked = ast.clone(
-    changes=True,
-    track=[old_function]
-)
-
-new_function = tracked[0]
-```
-
-### 5.6 Exporting
-
-Export emits a project tree without creating a parsed working version for
-further manipulation:
-
-```python
-working.export_to(
-    "generated-project",
-    overwrite=False,
-    changes=True
-)
-```
-
-### 5.7 Executing
-
-`exec()` invokes Make in the AST working directory:
-
-```python
-return_code = working.exec()
-```
-
-By default, it expects `artisan.make`:
+`exec` runs a command in the clone's folder and returns an `ExecResult`:
+
+| Attribute | Meaning |
+|---|---|
+| `returncode` | the command's exit status |
+| `output` | stdout and stderr, interleaved |
+| `trace` | the events the program recorded (section 9.3) |
+| `ok` | `returncode == 0` |
+
+Only clones can be executed, and only with no pending edits (`StateError`).
+`echo=True` (the default) prints the output while the command runs. A
+`timeout` (seconds) kills the command and raises `subprocess.TimeoutExpired`.
+
+### 9.2 The build
+
+The default command is `make -f artisan.make`, so a project usually contains
+an `artisan.make`:
 
 ```make
-program: main.cpp
-	g++ main.cpp ${ARTISAN_CXXFLAGS} -o program
-	./program
+run: app
+	./app
+
+app: main.cpp
+	"$(ARTISAN_CXX)" -O2 $(ARTISAN_CXXFLAGS) -o app $(AST_SOURCES) $(ARTISAN_LDFLAGS)
 ```
 
-A different makefile or rule can be selected:
+`exec` sets these variables:
 
-```python
-working.exec(
-    rule="profile",
-    makefile="artisan.make"
-)
-```
+| Variable | Value |
+|---|---|
+| `AST_WORKDIR` | the clone's folder |
+| `AST_SOURCES` | the sources' absolute paths |
+| `AST_FLAGS` | the flags given to the `Ast` (and `-std`) |
+| `ARTISAN_TRACE` | the trace file |
 
-Artisan supplies these variables to the process:
+The Conda environment also provides build-only variables (section 2.3):
+`ARTISAN_CXX` (the compiler), `ARTISAN_CXXFLAGS` (which includes the path of
+the `<artisan>` header) and `ARTISAN_LDFLAGS`. Artisan does not use them to
+run your build; they are there for `artisan.make`.
 
-- `AST_WORKDIR`
-- `AST_SOURCES`
-- `AST_ARGS`
-- `AST_DEFS`
+### 9.3 The C++ runtime and the trace
 
-Execution normally refuses to continue while annotations are pending. Commit
-and synchronise first:
-
-```python
-working.sync(commit=True)
-working.exec()
-```
-
-### 5.8 Runtime reports
-
-The bundled C++ header provides:
-
-- `artisan::Timer` for scoped timing;
-- `artisan::Report` for sending runtime data to the metaprogram; and
-- `artisan::Mem` for registering and querying allocation sizes.
-
-An Artisan makefile should compile with `${ARTISAN_CXXFLAGS}` so the runtime
-header and its dependencies are available.
-
-Python can receive a report while the generated program runs:
-
-```python
-captured = None
-
-def receive_report(ast, data):
-    global captured
-    captured = data
-
-working.exec(report=receive_report)
-print(captured)
-```
-
-The generated C++ program is responsible for connecting, emitting a complete
-Python-compatible value, and disconnecting:
+`#include <artisan>` gives instrumented code a small runtime. It needs only
+the C++ standard library (C++11 or later):
 
 ```cpp
-artisan::Report::connect();
-artisan::Report::write("[");
-artisan::Report::write("('measurement', %1%)", value);
-artisan::Report::emit("]");
-artisan::Report::disconnect();
+artisan::trace("loop", {{"tag", "L1"}, {"n", count}, {"ms", 3.5}, {"hot", true}});
 ```
 
-### 5.9 Discarding clones
-
-When a working version is no longer needed:
-
-```python
-working.discard()
-```
-
-`discard()` recursively removes the clone's working directory. Artisan refuses
-to discard an original, non-disposable AST.
-
-## 6. Recommended transformation pattern
-
-The following template captures the normal lifecycle:
-
-```python
-#!/usr/bin/env artisan
-
-from artisan import *
-
-# Locate the original project without spending time parsing it.
-ast = Ast(
-    "main.cpp",
-    parse=False
-).clone()
-
-try:
-    # 1. Query the current AST.
-    matches = ast.query(
-        "fn{FunctionDecl}",
-        where=lambda fn: fn.body is not None
-    )
-
-    # 2. Record token-level annotations.
-    for row in matches:
-        row.fn.instrument(
-            Action.begin,
-            code=f'printf("enter {row.fn.name}\\n");'
-        )
-
-    # 3. Preview if useful.
-    print(ast.unparse(changes=True))
-
-    # 4. Emit and reparse.
-    ast.commit()
-
-    # Nodes from `matches` are now stale. Requery before
-    # performing further semantic work.
-    transformed_functions = ast.query(
-        "fn{FunctionDecl}"
-    )
-
-    # 5. Write the clone's source files.
-    ast.sync()
-
-    # 6. Optionally compile and execute.
-    # ast.exec()
-
-finally:
-    # Omit this when the generated tree should be retained.
-    ast.discard()
-```
-
-If an exception occurs before `ast` is successfully cloned, initialise it
-separately or guard the cleanup as appropriate.
-
-## 7. Worked example: locating loop hotspots
-
-A loop hotspot profiler illustrates querying, instrumentation, execution, and
-the lifecycle together.
-
-### 7.1 Select the loops
-
-Find every loop in every source module:
-
-```python
-loops = ast.query(
-    "src{Module} => loop{loop}"
-)
-```
-
-Use `ForStmt` instead of `loop` when only `for` loops are required. Use a
-predicate such as `loop.is_outermost()` when nested-loop measurements are not
-wanted.
-
-### 7.2 Normalise loop bodies
-
-Counting iterations requires inserting code at the beginning of each loop
-body. First convert unbraced bodies into compound statements using the
-disjoint-wave pattern from Section 4.7.
-
-After the final commit, query the loops again. The original loop objects no
-longer belong to the current AST.
-
-### 7.3 Add runtime support
-
-Add the runtime header once to every module containing a matched loop:
-
-```python
-loops = ast.query(
-    "src{Module} => loop{loop}"
-)
-
-modules = loops.apply(
-    RSet.distinct,
-    target="src"
-)
-
-for row in modules:
-    row.src.instrument(
-        Action.before,
-        code="#include <artisan>\n"
-    )
-```
-
-### 7.4 Instrument loop boundaries
-
-For each loop, create a timing scope around the complete statement and insert
-an iteration counter at the beginning of its body:
-
-```python
-import re
-
-for row in loops:
-    loop = row.loop
-    tag = loop.tag
-    identifier = re.sub(r"\W", "_", tag)
-
-    loop.instrument(
-        Action.before,
-        code=(
-            "{\n"
-            f"long long __iterations_{identifier} = 0;\n"
-            f"artisan::Timer __timer_{identifier}("
-            "[](double elapsed) {"
-            f"artisan::Report::write("
-            f"\"('time', '{tag}', %1%),\", elapsed"
-            ");"
-            "});\n"
-        )
-    )
-
-    loop.instrument(
-        Action.begin,
-        code=f"++__iterations_{identifier};"
-    )
-
-    loop.instrument(
-        Action.after,
-        code=(
-            f"artisan::Report::write("
-            f"\"('iterations', '{tag}', %1%),\", "
-            f"__iterations_{identifier}"
-            ");\n"
-            "}\n"
-        )
-    )
-```
-
-The emitted structure is equivalent to:
+Each call appends one JSON line, `{"event": "loop", "tag": "L1", ...}`, to the
+file named by `ARTISAN_TRACE`, and flushes it. After the program exits,
+`result.trace` holds the events as dicts, in order. Events written before a
+crash are kept; a line cut short is ignored. Outside `exec` (no
+`ARTISAN_TRACE`), `trace` does nothing.
 
 ```cpp
 {
-    long long iterations = 0;
-
-    artisan::Timer timer([](double elapsed) {
-        artisan::Report::write(
-            "('time', 'loop-tag', %1%),",
-            elapsed
-        );
-    });
-
-    for (...)
-    {
-        ++iterations;
-        // original body
-    }
-
-    artisan::Report::write(
-        "('iterations', 'loop-tag', %1%),",
-        iterations
-    );
+  artisan::Timer t([](double ms) { artisan::trace("time", {{"ms", ms}}); });
+  ...   // the callback runs when t goes out of scope
 }
+double ms; { artisan::Timer t(ms); ... }       // or store the time in a variable
+
+artisan::Mem::reg(ptr, bytes);                 // record an allocation size
+artisan::Mem::size(ptr);                       // look it up
 ```
 
-When the generated scope ends, the timer destructor reports its elapsed time.
+`Timer` measures milliseconds (or nanoseconds with `Timer(cb, true)`).
 
-### 7.5 Instrument program reporting
+---
 
-The program must connect before any measured work and emit/disconnect before
-it terminates. A robust transformation must account for `return` statements
-inside `main`; simply inserting disconnection code at the closing brace may
-place it after an earlier return.
+## 10. Worked example: profiling loops
 
-One approach is to wrap the original body in an immediately invoked lambda,
-store its return value, and disconnect before returning that value. Another is
-to inject an RAII reporting guard whose destructor emits and disconnects.
-
-### 7.6 Emit, execute, and aggregate
+Time every outermost loop and count its iterations:
 
 ```python
-ast.sync(commit=True)
-ast.exec(report=receive_report)
+from artisan import Ast, RSet
+from artisan.weaver import *
+
+def profile(ast):
+    with ast.clone() as w:
+        rows = w.query("src{Module} => loop{ForStmt}",
+                       where=lambda loop: loop.is_outermost())
+
+        for row in rows.apply(RSet.distinct, target="src"):
+            row.src.weave(BEFORE, "#include <artisan>\n")
+
+        for row in rows:
+            tag = row.loop.tag
+            row.loop.weave(BEFORE,
+                f'{{ int n_{tag} = 0; '
+                f'artisan::Timer t_{tag}([](double ms) '
+                f'{{ artisan::trace("time", {{{{"loop", "{tag}"}}, {{"ms", ms}}}}); }});\n')
+            row.loop.weave(BEGIN, f"n_{tag}++;\n")
+            row.loop.weave(AFTER,
+                f'\nartisan::trace("count", {{{{"loop", "{tag}"}}, {{"n", n_{tag}}}}}); }}\n')
+
+        w.commit()
+        result = w.exec()
+        if not result.ok:
+            raise RuntimeError(result.output)
+        return result.trace
+
+for event in profile(Ast("main.cpp")):
+    print(event)
 ```
 
-Aggregate measurements by loop tag and report:
+Each loop is wrapped in a block that declares a counter and a timer. `BEGIN`
+counts iterations; the code after the loop records the count; the timer
+records the time when the block ends. `RSet.distinct` adds the header once
+per source. `tag` is unique per loop and is a valid C identifier for typical
+file names.
 
-- total elapsed time;
-- dynamic invocation count;
-- mean and maximum time per invocation;
-- total and mean iteration count;
-- source location and loop kind; and
-- percentage of measured runtime.
+---
 
-Nested-loop times are **inclusive**: an outer loop includes time spent in its
-inner loops. Adding every loop's time therefore double-counts nested work.
-Either label the measurements as inclusive or maintain a runtime nesting stack
-and subtract child time to derive exclusive measurements.
+## 11. Pitfalls
 
-## 8. Pitfalls
+**Weaving the original.** Originals are read-only. Clone first.
 
-### Using nodes after a commit
+**Reusing nodes after a commit.** They are stale. Query again or use
+`commit(track=...)`.
 
-`commit()` reparses changed modules. Requery or explicitly track nodes before
-continuing.
+**Reusing nodes of the original in a clone.** They belong to another ast, and
+the clone's code is formatted differently. Query the clone.
 
-### Treating `commit()` as a file write
+**Expecting pending edits in normal output.** `unparse()` shows committed
+code; use `unparse(changes=True)` to preview.
 
-`commit()` updates the semantic AST. Use `sync()` to update the clone's files.
+**Placing a statement after an expression.** `expr.weave(AFTER, ...)`
+inserts inside the expression. Use `expr.enclosing_stmt`.
 
-### Expecting pending annotations in normal output
+**`BEGIN`/`END` on an `if`.** Ambiguous: use `.body` or `.elsebody`.
 
-Use `unparse(changes=True)` to preview uncommitted annotations.
+**Replacing overlapping nodes.** Use `RSet.disjoint`, commit, and query again.
 
-### Transforming the original project
+**Weaving inside a macro.** Nodes inside an expansion have no text. Weave
+around the macro use (`is_macro_use`), replace it, or change the definition.
 
-Use `clone()` for transformations. The original AST is intentionally protected
-from synchronisation and deletion.
+**Expecting expanded code from `unparse()`.** It returns the code as written
+(`SQUARE(x[i])`). The tree has the expansion: walk it, or use `node.value`.
 
-### Calling `Action.begin` on an unbraced construct
+**Missing flags.** Without the right `-I` and `-D` flags, Clang reports
+errors (`ParseError`) or parses a different program than the compiler sees.
 
-`Action.begin` searches for `{`. Add a compound statement first.
+**Executing with pending edits.** Commit (or reset) first.
 
-### Instrumenting overlapping structures in one pass
+**Code after a pragma.** A pragma runs to the end of its line; start code
+woven after it with a newline.
 
-Use `RSet.disjoint`, commit one wave, and requery.
+---
 
-### Confusing containment with control flow
+## 12. Quick reference
 
-`=>` means AST ancestry. It does not mean “executes before,” “calls,” or
-“reaches.”
+### Loading
 
-### Omitting compilation arguments
+```python
+Ast(sources, *, flags=None, std=None, defaults=True, workdir=None)
+Ast.from_cmdline("a.cpp b.cpp -Iinc -DN=4")
+Ast.open("folder")                 # a kept clone
+artisan.verbose()
+```
 
-Clang needs the relevant language standard, include paths, definitions, and
-forced includes to parse the source accurately.
+### Ast
 
-### Executing with pending changes
+```python
+ast.sources, ast.module, ast.workdir, ast.flags, ast.std, ast.is_clone
+ast[id], ast.query(...), ast.find(source, line, column), ast.tree()
+ast.unparse(changes=False, align=False), ast.pragmas, ast.has_changes
+ast.clone(name=None, *, keep=False, overwrite=False)
+ast.commit(*, track=None), ast.reset()
+ast.export(path, *, overwrite=False), ast.exec(cmd=None, *, env=None, echo=True, timeout=None)
+ast.discard()
+```
 
-Use `sync(commit=True)` before `exec()`.
+### Nodes
 
-### Assuming tags are C++ identifiers
+```python
+node.id, node.entity, node.ancestry, node.isentity(e)
+node.location, node.range, node.start, node.end, node.is_stmt, node.tag
+node.parent, node.children, node.child(i), node.ancestors, node.descendants
+node.enclosing_stmt, node.enclosing_block
+node.value, node.macro, node.is_macro_use, node.type, node.shape, node.spelling, node.tokens
+node.pragmas, node.inner_pragmas
+node.unparse(changes=False, align=False, replace=None)
+node.query(...), node.tree(), node.weave(pos, code), node.is_stale
+```
 
-`node.tag` is useful as a report key, but paths and filenames may contain
-characters that are invalid in a C++ variable name. Sanitise it before using it
-as an identifier.
+### Weave positions
 
-## 9. Quick reference
+```python
+from artisan.weaver import *     # BEFORE, AFTER, BEGIN, END, REPLACE
+from artisan import Weave        # the StrEnum behind them
+```
+
+### Pragmas
+
+```python
+p.text, p.words, p.line, p.next, p.scope, p.weave(pos, code)
+```
 
 ### Common queries
 
 ```python
-ast.query("fn{FunctionDecl}")
-ast.query("loop{loop}")
-ast.query("decl{decl}")
-ast.query("expr{expr}")
-ast.query("fn{FunctionDecl} => call{CallExpr}")
-ast.query("outer{loop} ={2}> inner{loop}")
-ast.query("item{node}", where=lambda item: ...)
-node.query("descendant{node}")
+"fn{FunctionDecl}"
+"loop{loop}"
+"fn{FunctionDecl} => loop{ForStmt}"
+"outer{ForStmt} ={2}> inner{ForStmt}"
+"fn{FunctionDecl} ={1}> body{CompoundStmt}"
+"call{CallExpr}"
+"ref{DeclRefExpr}"
 ```
 
-### Common node operations
+### Errors
 
-```python
-node.entity
-node.isentity("expr")
-node.location
-node.range
-node.parent
-node.children
-node.descendants
-node.tokens
-node.unparse()
-node.query("item{node}")
-node.instrument(Action.before, code="...")
-```
-
-### Instrumentation actions
-
-```python
-Action.before
-Action.after
-Action.begin
-Action.end
-Action.replace
-Action.remove_semicolon
-Action.pragmas
-Action.attributes
-```
-
-### Lifecycle operations
-
-```python
-Ast(...)
-ast.clone(...)
-ast.unparse(changes=True)
-ast.commit(...)
-ast.reset()
-ast.sync(...)
-ast.export_to(...)
-ast.exec(...)
-ast.discard()
-```
-
-## 10. Where to go next
-
-The repository's `examples/` directory contains focused examples:
-
-- `examples/intro/`: applications, nodes, entities, queries, references, loops,
-  functions, and conditionals;
-- `examples/intermediate/`: unparsing, instrumentation, pragmas, attributes,
-  and property maps;
-- `examples/advanced/`: tokens, execution/reporting, cloning, and node
-  tracking;
-- `examples/runtime/`: use of the bundled C++ runtime; and
-- `examples/workflow/`: common analysis and transformation lifecycles.
-
-The most productive way to develop an Artisan metaprogram is incrementally:
-
-1. print the AST structure;
-2. develop and inspect the query;
-3. preview annotations with `changes=True`;
-4. commit and inspect the new AST;
-5. synchronise only a disposable clone; and
-6. compile and test the generated program.
+| Exception | Raised when |
+|---|---|
+| `ParseError` | Clang reports errors (loading, commit) |
+| `WeaveError` | weaving an original, an invalid position, a missing block, a macro expansion, an overlapping edit, a destroyed tracked node |
+| `StateError` | cloning, exporting or executing with pending edits; executing an original; using a stale node or a discarded clone |
+| `FileNotFoundError`, `FileExistsError` | missing sources or makefile; existing clone or export target |

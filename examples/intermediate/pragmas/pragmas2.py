@@ -1,32 +1,19 @@
-#!/usr/bin/env artisan
+#!/usr/bin/env python3
 
 from artisan import *
 
 ast = Ast('main.cpp')
 
-# in the previous example, all pragmas are captured inside the corresponding module.
-# we can override this behavior, and associate pragmas to specific constructs.
+# Artisan records where each pragma is, not what it means:
+#   p.next  => the statement or declaration that follows it (OpenMP style)
+#   p.scope => the node whose block contains it (Vitis HLS style), or the module
+for p in ast.pragmas:
+    nxt = f"{p.next.entity} at line {p.next.location.line}" if p.next else None
+    print(f"{p.text}\n    next: {nxt}\n    scope: {p.scope.entity}")
 
-# In this example, we wish to associate "artisan loop" pragmas to adjacent loops, and "artisan fn"
-# to adjacent function declarations.
-
-def artisan_pragmas(pragma):
-    if pragma [0] == "artisan":
-        if pragma[1] == "loop":
-            return "loop" # this is the entity we wish to associate to
-        elif pragma[1] == "fn":
-            return "FunctionDecl"
-        else:
-            return False # exclude pragma
-
-    # Returning None allows other rules to handle remaining pragmas.
-    # By default, all unhandled rules are captured inside module.
-    return None
-
-# we pass the 'artisan_pragmas' function to parse_pragmas
-ast.parse_pragmas(rules=[artisan_pragmas])
-
-table = ast.query("node{node}", where=lambda node: node.pragmas is not None)
-
-for row in table:
-    print(f"{row.node.id}:{row.node.entity} => {row.node.pragmas}")
+# Nodes give the same links from the other side:
+#   node.pragmas       => pragmas whose next is the node
+#   node.inner_pragmas => pragmas placed directly inside the node's block
+for row in ast.query("fn{FunctionDecl}"):
+    print(f"function {row.fn.name}: pragmas={[p.text for p in row.fn.pragmas]}, "
+          f"inner={[p.text for p in row.fn.inner_pragmas]}")

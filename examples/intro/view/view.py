@@ -1,8 +1,8 @@
-#!/usr/bin/env artisan
+#!/usr/bin/env python3
 
 from artisan import *
 
-ast = Ast('fib.cpp gcd.cpp')
+ast = Ast(['fib.cpp', 'gcd.cpp'])
 
 # The tree property prints the structure of an ast or a specific node.
 print("view the AST structure")

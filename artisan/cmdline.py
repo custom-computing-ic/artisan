@@ -1,99 +1,110 @@
-import pathlib
-import sys
-import argparse
+"""Compiler flags: splitting a command line, environment defaults and path handling."""
 import os
+import os.path as osp
 import shlex
 
-supported_source_ext = {'.cpp', '.cc', '.c', '.cl', '.cu', '.h', '.hpp', '.hh' }
+# flags whose value is a path; the value may follow as the next argument ("-I dir")
+# or be joined to the flag ("-Idir")
+PATH_FLAGS = ("-I", "-isystem", "-iquote", "-idirafter", "-include", "-imacros", "-isysroot")
 
-argp = argparse.ArgumentParser(add_help=False)
-argp.add_argument('-D', dest = 'defines',  nargs = 1, action = 'append', help = 'Predefine name as a macro [with value]')
-argp.add_argument('-U', dest = 'undefines',  nargs = 1, action = 'append', help = 'Pre-undefine name as a macro')
-argp.add_argument('-I', dest = 'includes',  nargs = 1, action = 'append', help = "Path to search for unfound #include's")
-argp.add_argument('-include', dest = 'headers',  nargs = 1, action = 'append', help = "Include headers")
+# flags that take the next argument as their value when written separately
+VALUE_FLAGS = PATH_FLAGS + ("-D", "-U", "-x", "-o", "-Xclang", "-target",
+                            "--cuda-path", "-working-directory")
 
-def parse(cmd=None):
-    # we are keeping it simple. Sources correspond to
-    # args that do not start with '-' and end with one
-    # of the supported extensions (supported_source_ext)
-
-    if cmd is None:
-        cmdlst = sys.argv[1:]
-    else:
-        cmdlst = shlex.split(cmd)
-
-    extra_flags = ""
-    # add ARTISAN_CXXFLAGS if exists
-    cxxflags = os.getenv('ARTISAN_CXXFLAGS')
-    if cxxflags is not None:
-        extra_flags = extra_flags + " " + cxxflags
-
-    # add ARTISAN_CXXFLAGS_FE if exists
-    cxxflags_fd = os.getenv('ARTISAN_CXXFLAGS_FE')
-    if cxxflags_fd is not None:
-        extra_flags = extra_flags + " " + cxxflags_fd
+DEFAULT_FLAGS_ENV = "ARTISAN_CXXFLAGS"
 
 
-    cmdlst.extend(shlex.split(extra_flags))
+def _as_list(value, what):
+    if value is None:
+        return []
+    if isinstance(value, (str, os.PathLike)):
+        return [os.fspath(value)]
+    try:
+        return [os.fspath(v) for v in value]
+    except TypeError:
+        raise TypeError(f"{what} must be a string or a list of strings") from None
 
-    # specify C++ standard
-    # only override if not specified
-    specified_std=False
-    for arg in cmdlst:
-        if arg.startswith("-std="):
-            specified_std = True
-            break
-    if not specified_std:
-        cxxstd = os.getenv('ARTISAN_CXXSTD')
-        if cxxstd is not None:
-            cmdlst.append('-std=%s' % cxxstd)
 
-    # parse arguments
-    spec, unspec = argp.parse_known_args(cmdlst)
+def sources_list(sources):
+    srcs = _as_list(sources, "sources")
+    if not srcs:
+        raise ValueError("no source files specified")
+    return srcs
 
-    source_names = []
-    compiler_args = []
-    preproc_args = []
 
-    for elem in unspec:
-        if elem[0] != '-' and pathlib.Path(elem).suffix in supported_source_ext:
-            source_names.append(elem)
+def flags_list(flags):
+    return _as_list(flags, "flags")
+
+
+def split_cmdline(cmd):
+    """Splits a command line into (sources, flags).
+
+    Every argument that starts with '-' is a flag; a flag in VALUE_FLAGS takes the
+    following argument as its value. Any other argument is a source file."""
+    if not isinstance(cmd, str):
+        raise TypeError("from_cmdline expects a string")
+    args = shlex.split(cmd)
+    sources, flags = [], []
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg.startswith("-"):
+            flags.append(arg)
+            if arg in VALUE_FLAGS:
+                if i + 1 >= len(args):
+                    raise ValueError(f"flag '{arg}' expects a value")
+                flags.append(args[i + 1])
+                i += 1
         else:
-            compiler_args.append(elem)
+            sources.append(arg)
+        i += 1
+    return sources, flags
 
 
-    if spec.includes is not None:
-        for incl in spec.includes:
-           compiler_args.extend(['-I', incl[0]])
-
-    if spec.headers is not None:
-        for s in spec.headers:
-           compiler_args.extend(['-include', s[0]])
-
-    if spec.defines is not None:
-        for s in spec.defines:
-           preproc_args.extend(['-D', s[0]])
-
-    if spec.undefines is not None:
-        for s in spec.undefines:
-           preproc_args.extend(['-U', s[0]])
-
-    return (source_names, compiler_args, preproc_args)
+def default_flags():
+    """Flags from the ARTISAN_CXXFLAGS environment variable (set by the Conda environment)."""
+    return shlex.split(os.environ.get(DEFAULT_FLAGS_ENV, ""))
 
 
+def _map_paths(flags, fn):
+    out = []
+    i = 0
+    while i < len(flags):
+        arg = flags[i]
+        if arg in PATH_FLAGS:
+            if i + 1 < len(flags):
+                out.extend([arg, fn(flags[i + 1])])
+                i += 2
+                continue
+        else:
+            # joined form, e.g. "-Iinc"; longest flag first so "-isystem" is not read as "-i..."
+            for f in sorted(PATH_FLAGS, key=len, reverse=True):
+                if arg.startswith(f) and len(arg) > len(f):
+                    arg = f + fn(arg[len(f):])
+                    break
+        out.append(arg)
+        i += 1
+    return out
 
 
+def absolute_paths(flags, base):
+    """Makes the paths of include-like flags absolute, relative to 'base'."""
+    return _map_paths(flags, lambda p: p if osp.isabs(p) else osp.normpath(osp.join(base, p)))
 
 
+def remap_paths(flags, old_root, new_root):
+    """Rewrites include-like paths inside 'old_root' so they point inside 'new_root'."""
+    def fn(p):
+        if osp.isabs(p) and osp.commonpath([p, old_root]) == old_root:
+            return osp.normpath(osp.join(new_root, osp.relpath(p, old_root)))
+        return p
+    return _map_paths(flags, fn)
 
 
-
-
-
-
-
-
-
-
-
-
+def relative_paths(flags, root):
+    """Rewrites include-like paths inside 'root' relative to it (other paths are kept)."""
+    def fn(p):
+        if osp.isabs(p) and osp.commonpath([p, root]) == root:
+            return osp.relpath(p, root)
+        return p
+    return _map_paths(flags, fn)

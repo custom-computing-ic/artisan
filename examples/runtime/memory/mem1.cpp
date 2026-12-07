@@ -1,10 +1,5 @@
 #include <artisan>
-
-// Notes about the macro "ARTISAN_MEM_INIT":
-//     => must be inserted after including the <artisan> header
-//     => only specified once, for instance, where the main function resides
-
-ARTISAN_MEM_INIT
+#include <cstdio>
 
 void print_report(void *x1, void *x2, void *x3, void *x4, void *x5) {
     printf("a (%p) => %ld\n", x1, artisan::Mem::size(x1));

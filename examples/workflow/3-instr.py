@@ -1,11 +1,17 @@
 from artisan import *
+import artisan.weaver as weaver
+import os.path as osp
+import tempfile
 
-# optimisation over 2-instr.py:
-#    => original code is not parsed
-#    => clone can be analysised and instrumented
-ast = Ast("main.cpp", parse=False).clone()
+# Keeping a clone: clone(keep=True) keeps its folder after the 'with' block,
+# and Ast.open() reopens it later as an editable clone.
+ast = Ast("main.cpp")
+folder = osp.join(tempfile.mkdtemp(), "version1")
 
-ast.sources[0].module.instrument(action=Action.before, code="// begin\n")
-ast.sources[0].module.instrument(action=Action.after, code="\n// end")
+with ast.clone(folder, keep=True) as w:
+    w.module.weave(weaver.BEFORE, "// version 1\n")
+    w.commit()
 
-ast.commit()  # commit change, ast will be changed
+w = Ast.open(folder)
+print(w.unparse())
+w.discard()      # deletes the folder

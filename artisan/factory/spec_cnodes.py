@@ -23,23 +23,19 @@ class FunctionDecl(CNodeDecl):
                 params_str = ", ".join([ f"{p[0].spelling} {p[1]}" for p in self.params])
                 return f"{self.rettype.spelling} ({params_str})"
 
-        cursor = self.__cursor__
-        table = self.query("fd{FunctionDecl}={1}>param{ParmDecl}", where=lambda fd: fd.id == self.id )
-
-        params = []
-        for r in table:
-            param = r.param
-            params.append((param.__cursor__.type, param.spelling))
+        # direct children, not a query: properties may be used inside query predicates
+        params = [(param.__cursor__.type, param.spelling)
+                  for param in self.children if param.isentity("ParmDecl")]
 
         return FnSignature(self.__cursor__.result_type, params)
 
     @property
     def body(self):
-        table = self.query("fn{FunctionDecl}={1}>body{CompoundStmt}", where=lambda fn: fn.id == self.id)
-        if len(table) == 0:
-            return None
-        else:
-            return table[0].body
+        """The function's body, or None for a declaration without a definition."""
+        for child in self.children:
+            if child.isentity("CompoundStmt"):
+                return child
+        return None
 
 class CallExpr(CNodeExpr):
     @property
@@ -188,9 +184,8 @@ class DeclRefExpr(CNodeExpr):
                 raise RuntimeError(f"internal error: assuming ArraySubscriptExpr has 2 children, but ended up having {_array.num_children}!")
 
             # index 1 is the subscript expression
-            res = _array.child(1).query("ref{DeclRefExpr}", where=lambda ref: ref.id == self.id)
-
-            if res: # inside subscript
+            subscript = _array.child(1)
+            if any(n.id == self.id for n in [subscript] + list(subscript.descendants)): # inside subscript
                 return AccessType(self, True, False)
 
 

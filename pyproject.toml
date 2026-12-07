@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "imperial-cc-artisan"
-version = "1.5"
+version = "2.0"
 authors = [
   { name="Gabriel Figueiredo", email="gabriel.figueiredo@imperial.ac.uk" },
 ]
@@ -18,8 +18,6 @@ classifiers = [
 ]
 
 dependencies = [
-    "pyzmq",
-    "pcpp",
     "colorama"
 ]
 
