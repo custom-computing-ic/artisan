@@ -17,8 +17,7 @@ if [ "$(uname -s)" = Darwin ] && command -v xcrun >/dev/null 2>&1; then
     _artisan_sdk=$(xcrun --show-sdk-path 2>/dev/null || true)
     [ -z "$_artisan_sdk" ] || ARTISAN_CXXFLAGS="$ARTISAN_CXXFLAGS -isysroot $(_artisan_quote "$_artisan_sdk")"
 fi
-export ARTISAN_LDFLAGS="-L$(_artisan_quote "$CONDA_PREFIX/lib") -Wl,-rpath,$(_artisan_quote "$CONDA_PREFIX/lib") -lzmq"
-export ARTISAN_CXXSTD=c++17
+export ARTISAN_LDFLAGS="-L$(_artisan_quote "$CONDA_PREFIX/lib") -Wl,-rpath,$(_artisan_quote "$CONDA_PREFIX/lib")"
 export PATH="$_artisan_dir/assets/scripts:$PATH"
 unset _artisan_dir _artisan_include _artisan_sdk
 unset -f _artisan_quote

@@ -1,4 +1,4 @@
-#!/usr/bin/env artisan
+#!/usr/bin/env python3
 
 from artisan import *
 

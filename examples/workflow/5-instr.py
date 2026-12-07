@@ -1,27 +1,17 @@
 from artisan import *
+import artisan.weaver as weaver
 
+# Backtracking: a clone of a clone keeps a version while you keep changing
+# the first one.
 ast = Ast("main.cpp")
 
-ast0 = ast.clone()
+with ast.clone() as v1:
+    v1.module.weave(weaver.BEFORE, "// version 1\n")
+    v1.commit()
 
-# instrument
-ast0.sources[0].module.instrument(action=Action.before, code="// begin\n")
-ast0.sources[0].module.instrument(action=Action.after, code="// end\n")
+    with v1.clone() as v2:          # a copy of version 1
+        v2.module.weave(weaver.BEFORE, "// version 2\n")
+        v2.commit()
+        print(v2.unparse())
 
-# when executing, we must sync ast with storage. Changes were made, 
-# so we must commit first.
-ast0.commit()
-
-ast1 = ast0.clone() # keep this version
-
-# instrument
-ast0.sources[0].module.instrument(action=Action.before, code="\n// another begin")
-ast0.sources[0].module.instrument(action=Action.after, code="\n// another end")
-
-ast0.commit()
-
-print(ast0.unparse())
-
-ast0 = ast1 # backtrack
-
-print(ast0.unparse())
+    print(v1.unparse())             # version 1 is unchanged

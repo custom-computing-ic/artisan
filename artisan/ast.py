@@ -1,469 +1,405 @@
-import os.path as osp
-from urllib.request import parse_keqv_list
-from colorama import Fore, Style
-import uuid
+"""The Ast: a program's sources parsed into one graph of nodes.
 
+An ast loaded from your files (an *original*) is read-only: it can be queried and
+analysed, and its files are never written. To change code, clone it:
+
+    ast = Ast("main.cpp")
+    with ast.clone() as w:            # a formatted copy in a temporary folder
+        loop = w.query("l{ForStmt}")[0].l
+        loop.weave("before", "// hot loop\\n")
+        w.commit()                    # re-parses and writes the clone's files
+        result = w.exec()             # runs 'make -f artisan.make' in the clone
+    # the clone's folder is deleted here (unless clone(keep=True))
+"""
 import html
+import json
+import os
+import os.path as osp
+import shlex
 import shutil
+import tempfile
 
-import getpass
-
-from heterograph.utils.display import terminal_cpp
-from heterograph import hgraph
-
-from artisan import storage
-from artisan.source_manager import CLSourceManager
-from artisan.instrumentation import CodeInstrument
-from artisan.unparser import pretty_print
-from artisan.storage import SourceDiff
-from artisan.query import query_visitor
 import clang.cindex as ci
+from heterograph import hgraph
+from heterograph.utils.display import terminal_cpp
 
-'''
-AST states:
-- aligned: has been formated before cloning. You can only track nodes for aligned asts.
-- discardable: by default ASTs are not discardable (cannot be removed),
-               cloned ASTs are discardable, and therefore can be removed.
+from artisan import cmdline, execution, storage
+from artisan.errors import StateError, WeaveError
+from artisan.log import logger
+from artisan.query import query_visitor
+from artisan.source_manager import PREPROCESSING_KINDS, SourceManager
+from artisan.unparser import format_code, pretty_print
+from artisan.weaver import _map_replacements
 
-- has_changes: code has been instrumented (annotated), but not yet reflected in the AST
-- synced: ast reflects the code (storage)
+META_DIR = ".artisan"
+META_FILE = "ast.json"
+MAKEFILE = "artisan.make"
 
-
-ast = AST("...") ; ast is not changed + synced
-ast.instrument(...) ; ast is changed + synced
-ast.commit(...) ; ast is not changed + not sync
-ast.sync(...) ; ast is not changed + sync
-
-'''
 
 class Ast(hgraph.HGraph):
-    # cmd can be None (get sys.argv) or string
 
-    ### preprocessor: 0: disabled, 1: source (local) #defines, 2: process #if* conditionals, 3: process #includes (global #defines)
-    def __init__(self, cmd=None, *, workdir=None, parse=True, preprocessor=None):
+    def __init__(self, sources, *, flags=None, std=None, defaults=True, workdir=None):
+        """Parses one or more source files.
+
+        sources:  a path or a list of paths (any language libclang supports; Clang picks
+                  the language from the extension, or from flags such as ['-x', 'c++']).
+        flags:    compiler flags, e.g. ['-Iinc', '-DN=4']. Relative include paths are
+                  relative to the current directory.
+        std:      language standard, e.g. 'c++20' or 'c11' (default: Clang's default).
+        defaults: add the flags in $ARTISAN_CXXFLAGS (set by the Conda environment).
+        workdir:  the project folder, copied by clone() (default: the folder that
+                  contains all sources).
+        """
         super().__init__()
+        srcs = cmdline.sources_list(sources)
+        user_flags = cmdline.absolute_paths(cmdline.flags_list(flags), os.getcwd())
+        self._setup(srcs, user_flags, std, defaults, workdir, is_clone=False, keep=True)
 
-        # graph/vertex styles
-        self.vstyle={'label': Ast.label_vx }
+    @classmethod
+    def from_cmdline(cls, cmd, *, std=None, defaults=True, workdir=None):
+        """Creates an ast from a command line string, e.g. 'fib.cpp gcd.cpp -Iinc -DN=4'."""
+        sources, flags = cmdline.split_cmdline(cmd)
+        return cls(sources, flags=flags, std=std, defaults=defaults, workdir=workdir)
 
-        self.cmd = cmd
-        self.instr = CodeInstrument()
-        self.source_manager = CLSourceManager(ast=self,
-                                              cmd=cmd,
-                                              workdir=workdir)
-        self.read_only = True
-        self.is_discardable = False
-        self.is_aligned = False
-        self.is_parsed = parse
+    @classmethod
+    def open(cls, path):
+        """Reopens a clone kept with clone(keep=True). The result is an editable clone
+        that is not deleted automatically."""
+        workdir = osp.abspath(path)
+        meta_path = osp.join(workdir, META_DIR, META_FILE)
+        if not osp.isfile(meta_path):
+            raise FileNotFoundError(f"not an Artisan clone (missing {META_DIR}/{META_FILE}): {workdir}")
+        with open(meta_path) as f:
+            meta = json.load(f)
+        ast = cls.__new__(cls)
+        hgraph.HGraph.__init__(ast)
+        flags = cmdline.absolute_paths(meta["flags"], workdir)
+        ast._setup([osp.join(workdir, s) for s in meta["sources"]], flags, meta.get("std"),
+                   meta.get("defaults", True), workdir, is_clone=True, keep=True)
+        return ast
 
-        if self.is_parsed:
-            print(f"[i] loading ast {Fore.LIGHTBLACK_EX}(workdir: {self.workdir}){Style.RESET_ALL}")
-        else:
-            print(f"[i] loading ast [no parsing] {Fore.LIGHTBLACK_EX}(workdir: {self.workdir}){Style.RESET_ALL}")
+    def _setup(self, paths, user_flags, std, defaults, workdir, *, is_clone, keep):
+        self.vstyle = {'label': Ast.label_vx}
+        self._user_flags = list(user_flags)
+        self._std = std
+        self._defaults = bool(defaults)
+        self._is_clone = is_clone
+        self._keep = keep
+        self._discarded = False
+        flags = list(self._user_flags)
+        if self._defaults:
+            flags += cmdline.default_flags()
+        if std:
+            flags.append(f"-std={std}")
+        self.source_manager = SourceManager(self, paths, flags, workdir)
+        logger.info(f"loading {'clone' if is_clone else 'ast'} ({self.workdir})")
+        for src in self.sources:
+            self.source_manager.load(src)
 
-        if preprocessor is None:
-            preprocessor = 1 # preprocess local defs
-
-        self.preprocessor = preprocessor
-
-        if self.is_parsed:
-            for src in self.sources:
-                self.source_manager.build_module(srcname=src.name, preprocessor_control=self.preprocessor)
-
-
-    def unmanaged(self):
-        self.is_discardable = True
-
-
+    # ------------------------------------------------------------ properties
     @property
-    def has_changes(self):
-        return self.is_parsed and len(self.instr.changed) > 0
+    def is_clone(self):
+        return self._is_clone
 
     @property
     def workdir(self):
-        return self.sources.workdir
-
-
-    # return ast[cnode-id] => cnode
-    def __getitem__(self, idx):
-        cnode = self.source_manager.sources.idx_vx.get(idx, None)
-        if cnode is None:
-            raise RuntimeError("cannot find cnode: %s" % str(idx))
-        return cnode
-
-    # finds the closest cnode from (source, line, column)
-    def find(self, source, line, column):
-        db_elem = self.sources[source]
-
-        tu = db_elem.translation_unit
-        file = ci.File.from_name(tu, source)
-
-        # this location is approximate
-        location = ci.SourceLocation.from_position(tu, file, line, column)
-        cursor = ci.Cursor.from_location(tu, location)
-
-        if cursor is None:
-            return None
-
-        cnode = self.source_manager.get_cnode(cursor)
-
-        return cnode
+        return self.source_manager.workdir
 
     @property
     def sources(self):
         return self.source_manager.sources
 
-    # nodes0: [ a0, b0, c0, ... ]
-    # src0: { srcname: source-code0, ... }
-    # src1: { srcname: source-code0, ... }
-    # returns: track nodes [ a1, b1, c1, ... ]
+    @property
+    def module(self):
+        """The module (top node) of the only source; use sources[i].module with several sources."""
+        if len(self.sources) != 1:
+            raise ValueError(f"the ast has {len(self.sources)} sources: use ast.sources[i].module")
+        return self.sources[0].module
 
-    @staticmethod
-    def __track(nodes_in, src0, src1, ast1):
-        tracked_sources = {}
-        for src in src0:
-            old_code = src0[src]
-            new_code = src1[src]
-            tracked_sources[src] = SourceDiff(old_code, new_code)
+    @property
+    def flags(self):
+        """The flags given by the user (without the environment defaults)."""
+        return list(self._user_flags)
 
-        lst = []
-        for cn in nodes_in:
-            loc = cn.location
-            lst.append((cn.entity, cn.srcname, loc.line, loc.column))
+    @property
+    def std(self):
+        return self._std
 
-        ret = []
-        for e in lst:
-            # e[0] -> kind, e[1] -> source, e[2]-> old line, e[3] -> column
-            source = e[1]; column = e[3]
-            line = tracked_sources[source].map(e[2])
+    @property
+    def has_changes(self):
+        return any(len(src.edits) > 0 for src in self.sources)
 
-            if line is None:
-                raise RuntimeError("tracked cnode destroyed: %s" % str(e))
-            cnode = ast1.find(source, line, column)
-            # integerity check
-            loc = cnode.location
-            if cnode.entity == e[0] and loc.line == line and loc.column == e[3]:
-                ret.append(cnode)
-            else:
-                raise RuntimeError("internal error: tracked cnode integrity is destroyed: %s" % str(e))
-        return ret
+    @property
+    def pragmas(self):
+        """All pragmas of all sources, in source order."""
+        return [p for src in self.sources for p in src.pragmas]
 
+    def __getitem__(self, idx):
+        cnode = self.sources.idx_vx.get(idx)
+        if cnode is None:
+            raise KeyError(f"cannot find cnode: {idx}")
+        return cnode
 
-    def commit(self, *, track=None, preprocessor=None):
-        if preprocessor is None:
-            preprocessor = self.preprocessor
+    def __enter__(self):
+        return self
 
-        if not self.is_parsed:
-            raise RuntimeError("cannot commit an unparsed ast!")
+    def __exit__(self, exc_type, exc, tb):
+        if self._is_clone and not self._keep and not self._discarded:
+            self.discard()
+        return False
 
-        if track is not None:
-            if not self.is_aligned:
-                raise RuntimeError("tracking nodes disabled: must clone ast with align parameter=True!")
+    def __repr__(self):
+        kind = "clone" if self._is_clone else "original"
+        names = ", ".join(s.name for s in self.sources)
+        return f"<Ast {kind} {self.workdir} [{names}]>"
 
-            src0 = { src.name:src.code for src in self.sources }
+    def _check_writable(self):
+        if self._discarded:
+            raise StateError("the clone was discarded")
+        if not self._is_clone:
+            raise WeaveError("the ast is read-only (an original): clone it first, "
+                             "e.g. 'with ast.clone() as w: ...'")
 
-        print("[i] commiting ast")
+    # ------------------------------------------------------------ queries
+    def query(self, select, **kwargs):
+        return query_visitor(self, vs=self.source, select=select, **kwargs)
 
+    def find(self, source, line, column):
+        """The innermost node at (line, column) of a source, or None. Code is preferred
+        over preprocessing records (a MacroInstantiation overlaps the code it expands to),
+        and within a macro use the node is the macro use itself: nodes inside the
+        expansion have no text of their own."""
+        src = self.sources[source]
+        tu = src.translation_unit
+        f = ci.File.from_name(tu, src.path)
+        offset = ci.SourceLocation.from_position(tu, f, line, column).offset
+        node = src.module
+        while True:
+            hits = [k for k in node.children if k.start <= offset < k.end]
+            if not hits:
+                return node if node is not src.module else None
+            code = [k for k in hits if k.__cursor__.kind not in PREPROCESSING_KINDS]
+            node = (code or hits)[0]
+            if node.macro is not None:
+                return node
 
-        # atomic: parse every changed module first (raises ParseError, leaving the
-        # ast and its pending annotations unchanged), then replace the modules
-        sm = self.source_manager
-        parsed = []
-        for srcname in sorted(self.instr.changed):
-            code = sm.emit_module(srcname=srcname, preprocessor_control=preprocessor)
-            parsed.append((srcname, sm.parse_module(srcname=srcname, code=code), code))
+    def tree(self, info=None, depth=-1):
+        for source in self.sources:
+            source.module.tree(info, depth)
 
-        for (srcname, tu, code) in parsed:
-            sm.install_module(srcname=srcname, tu=tu, code=code)
-
-        self.instr.reset()
-
-        if track is not None:
-            src1 = { src.name:src.code for src in self.sources }
-            return Ast.__track(track, src0, src1, self)
-
-        return None
-
-    def clone(self, name=None, *, track=None, overwrite=True, changes=None, align=None, parse=True,
-              preprocessor=None, new_args=None, new_defs=None):
-        if align is None:
-            if not self.is_discardable:
-                align = True # self is not a clone, so the clone will be aligned by default
-            else:
-                align = self.is_aligned #
-
-        if (changes is not None) and not self.is_parsed:
-            raise RuntimeError("ast is not parsed: 'changes' parameter cannot be used!")
-
-        if changes is None:
-            if self.has_changes:
-                raise RuntimeError("ast has changes: use 'changes=True|False' parameter to specify which version to use.")
-            changes = False
-
-        if preprocessor is None:
-            preprocessor = self.preprocessor
-
-        sources = self.sources
-
-        if name is None:
-            while True:
-
-                workdir = osp.abspath(osp.join('/tmp', getpass.getuser(), '.artisan-clones', f'project_{str(uuid.uuid4())[:8]}'))
-                # avoid collisions
-                if not osp.isdir(workdir):
-                    break
-        else:
-            if osp.isabs(name):
-                workdir = name
-            else:
-                workdir = osp.abspath(osp.join(osp.curdir, name))
-
-        if track is not None:
-            if not self.is_aligned:
-                raise RuntimeError("cannot track nodes: ast is not aligned!")
-
-            src0 = { src.name:src.code for src in sources }
-
-
-        if osp.isfile(workdir):
-            raise RuntimeError(f"cannot clone: path '{workdir}' is a file!")
-
-        if sources.workdir == workdir:
-            raise RuntimeError(f"cannot clone on the same working directory as the original ast: {workdir}!")
-
-        if not overwrite:
-            if osp.exists(workdir):
-                raise RuntimeError("directory '%s' exists! [overwrite is set to off]" % workdir)
-
-        print(f"[i] cloning: {Fore.BLUE}{self.source_manager.workdir}{Fore.LIGHTBLACK_EX} ▶▶▶ {Fore.LIGHTCYAN_EX}{workdir}{Style.RESET_ALL}")
-
-        storage.copy_tree(sources.workdir, workdir)
-
-        for src in sources:
-            filename = osp.join(workdir, src.name)
-            if not self.is_parsed:
-                with open(filename, 'r') as f:
-                    code = f.read()
-                    if align:
-                        code = pretty_print(code)
-                        desc = f"    +- aligning: {Fore.LIGHTCYAN_EX}⥂ {filename}{Style.RESET_ALL}"
-                    else:
-                        desc = f"    +- writing: {Fore.LIGHTCYAN_EX}{filename}{Style.RESET_ALL}"
-
-
-            else:
-                nchanges = self.instr.num_module_changes(src.translation_unit)
-                if not align:
-                    desc = f"    +- writing: {Fore.LIGHTCYAN_EX}{filename} ◀◀◀ {Fore.LIGHTBLACK_EX}{nchanges} change(s){Style.RESET_ALL}"
-                else:
-                    desc = f"    +- writing/aligning: {Fore.LIGHTCYAN_EX}⥂ {filename} ◀◀◀ {Fore.LIGHTBLACK_EX}{nchanges} change(s){Style.RESET_ALL}"
-
-                code = src.module.unparse(changes=changes, align=align)
-
-
-            with open(filename, 'w+') as f:
-                print(desc)
-                print(code, file=f)
-
-        if new_args is None:
-            _args = self.source_manager.args
-        else:
-            _args = new_args
-
-        if new_defs is None:
-            _defs = self.source_manager.defs
-        else:
-            _defs = new_defs
-
-
-        cmd = " ".join([osp.join(workdir, src.name) for src in self.sources]) + " " + \
-              " ".join(_args) + " " +\
-              " ".join(_defs)
-
-        new_ast = Ast(cmd=cmd, workdir=workdir, parse=parse, preprocessor=preprocessor)
-        new_ast.is_discardable = True
-        if align == True:
-            new_ast.is_aligned = True
-
-        if track is not None:
-            src1 = { src.name:src.code for src in new_ast.sources }
-            ret = Ast.__track(track, src0, src1, new_ast)
-            return (new_ast, ret)
-
-        return new_ast
-
-
-    def sync(self, commit=None):
-        if not self.is_parsed:
-            raise RuntimeError("cannot sync an unparsed ast!")
-
-        if not self.is_discardable:
-            raise RuntimeError("Cannot sync: AST is not discardable (hint: clone first)! ")
-
-        if self.has_changes:
-            if commit is None:
-                raise RuntimeError("cannot sync: ast contains changes. Hint: use ast.sync(commit=True or False)!")
-            if commit:
-                self.commit()
-
-        workdir = self.source_manager.workdir
-        for src in self.sources:
-            filename = osp.join(workdir, src.name)
-            with open(filename, 'w+') as f:
-                print(f"[i] syncing: {Fore.YELLOW}ast{Fore.LIGHTBLACK_EX} ▶▶▶ {Fore.LIGHTRED_EX}%s{Style.RESET_ALL}" % filename)
-
-                #print("/* MARKED: %s */" % datetime.utcfromtimestamp(timestamp).strftime('%Y-%m-%d %H:%M:%S'), file=f)
-                code = src.module.unparse(changes=True, align=self.is_aligned)
-                print(code, file=f)
-
-
-    def export_to(self, out_dir, *, overwrite=False, changes=None, align=None):
-        self.clone(name=out_dir, overwrite=overwrite, changes=changes, parse=False, align=align)
-
-    def unparse(self, **kwargs):
+    def unparse(self, changes=False, align=False):
         code = ""
         for source in self.sources:
             if len(self.sources) > 1:
                 code += f"===========[{source.name}]============\n"
-            else:
-                code += "\n"
-            code += source.module.unparse(**kwargs)
-
+            code += source.module.unparse(changes=changes, align=align)
         return code
 
-    def exec(self, rule='', *, makefile="artisan.make", force=False, env=None, report=None, addr="*", port=9865):
-        if not force:
-            if self.has_changes:
-                raise RuntimeError("cannot execute: ast has changes! (hint: use force=True ignore changes)")
+    # ------------------------------------------------------------ lifecycle
+    def clone(self, name=None, *, keep=False, overwrite=False):
+        """Copies the workdir to a new folder, formats the sources (clang-format, with
+        braces added to every body) and returns the copy as an editable ast.
 
-        # env {'VAR0', 'val0', 'VAR1': 'val1'}
-        import subprocess
-        import os
-        import threading
-        from queue import Queue
+        name:      target folder (default: a new temporary folder).
+        keep:      keep the folder when a 'with' block ends (reopen it with Ast.open).
+        overwrite: replace the target folder if it exists.
+        """
+        if self._discarded:
+            raise StateError("the clone was discarded")
+        if self.has_changes:
+            raise StateError("cannot clone: the ast has uncommitted changes (commit() or reset() first)")
 
-        print(f"[i] executing: {Fore.YELLOW}ast{Fore.LIGHTBLACK_EX} ({Fore.LIGHTBLACK_EX}{makefile}){Style.RESET_ALL}")
-
-        if (not osp.exists(osp.join(self.source_manager.workdir, makefile))):
-            raise RuntimeError("expecting '{}' in base directory '{}' to execute ast!".format(makefile, self.sources.workdir))
-
-        # build and execute
-        cmd = ['make', '-f', makefile]
-        if rule != '':
-            cmd.append(rule)
-
-        _env = os.environ.copy()
-        if env is not None:
-           _env.update(env)
-
-        # extra ast vars
-        _env.update({'AST_WORKDIR': self.source_manager.workdir,
-                     'AST_SOURCES': " ".join([osp.join(self.source_manager.workdir, s.name) for s in self.sources]),
-                     'AST_DEFS': " ".join(self.source_manager.defs),
-                     'AST_ARGS': " ".join(self.source_manager.args)
-                     })
-
-        def thread_run(cmd, env, que):
-            proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=self.sources.workdir)
-            while True:
-                output = proc.stdout.readline()
-                if output == b'' and proc.poll() is not None:
-                    break
-                if output:
-                    print(f"{Fore.LIGHTCYAN_EX}> %s{Style.RESET_ALL}" % output.strip().decode('utf8'))
-            rc = proc.poll()
-            que.put(rc)
-
-        que = Queue()
-        thread = threading.Thread(target=thread_run, args=(cmd, _env, que))
-
-        if report is not None:
-            # fn => def report(ast, data)
-            import zmq
-
-            context = zmq.Context()
-            socket = context.socket(zmq.PULL)
-            socket.bind('tcp://{}:{}'.format(addr, port))
-
-            try:
-                thread.start()
-                while True:
-                    if socket.poll(timeout=100):
-                        result = socket.recv().decode('utf-8')
-                        if result:
-                            report(self, eval(result))
-                        else:
-                            break
-                    elif not thread.is_alive():
-                        break
-                thread.join()
-            finally:
-                socket.close()
-                context.term()
-
+        if name is None:
+            target = tempfile.mkdtemp(prefix="artisan-clone-")
         else:
-            thread.start()
-            thread.join()
+            target = osp.abspath(os.fspath(name))
+            if target == self.workdir:
+                raise ValueError(f"cannot clone into the ast's own workdir: {target}")
+            if osp.isfile(target):
+                raise FileExistsError(f"cannot clone: '{target}' is a file")
+            if osp.exists(target) and not overwrite:
+                raise FileExistsError(f"cannot clone: '{target}' exists (use overwrite=True)")
 
-        return que.get()
+        logger.info(f"cloning {self.workdir} -> {target}")
+        try:
+            storage.copy_tree(self.workdir, target, ignore_names={META_DIR})
+            for src in self.sources:
+                with open(osp.join(target, src.name), "wb") as f:
+                    f.write(format_code(src.code, src.name)[0])
 
+            flags = cmdline.remap_paths(self._user_flags, self.workdir, target)
+            _write_meta(target, [s.name for s in self.sources], flags, self._std, self._defaults)
+
+            new = Ast.__new__(Ast)
+            hgraph.HGraph.__init__(new)
+            new._setup([osp.join(target, s.name) for s in self.sources], flags, self._std,
+                       self._defaults, target, is_clone=True, keep=keep)
+        except BaseException:
+            shutil.rmtree(target, ignore_errors=True)
+            raise
+        return new
+
+    def commit(self, *, track=None):
+        """Applies the pending weaves: re-parses the changed sources, formats them and
+        writes them to the clone's folder. If any source fails to parse, ParseError is
+        raised and nothing changes.
+
+        track: nodes of this ast; returns the corresponding nodes after the commit.
+        """
+        self._check_writable()
+        sm = self.source_manager
+        changed = [src for src in self.sources if len(src.edits) > 0]
+
+        # where each tracked node will be, before anything changes
+        plans = []
+        if track is not None:
+            for node in track:
+                if node.ast is not self:
+                    raise ValueError(f"tracked node {node.id} does not belong to this ast")
+                plans.append(_TrackPlan(node))
+
+        logger.info(f"committing {len(changed)} source(s)")
+        parsed = []
+        for src in changed:
+            code = src.edits.apply(src.code)
+            formatted, replacements = format_code(code, src.name)
+            tu = sm.parse(src, formatted)
+            parsed.append((src, tu, formatted, replacements))
+
+        for plan in plans:
+            for (src, _, _, replacements) in parsed:
+                if src is plan.source:
+                    plan.map(replacements)
+
+        for (src, tu, code, _) in parsed:
+            with open(src.path, "wb") as f:
+                f.write(code)
+        for (src, tu, code, _) in parsed:
+            sm.install(src, tu, code)
+
+        if track is not None:
+            return [plan.resolve() for plan in plans]
+        return None
 
     def reset(self):
+        """Discards the pending weaves."""
+        for src in self.sources:
+            src.edits.clear()
+
+    def export(self, path, *, overwrite=False):
+        """Copies the workdir, with the ast's (committed) code, to another folder."""
         if self.has_changes:
-            self.instr.reset()
+            raise StateError("cannot export: the ast has uncommitted changes (commit() or reset() first)")
+        target = osp.abspath(os.fspath(path))
+        if target == self.workdir:
+            raise ValueError(f"cannot export into the ast's own workdir: {target}")
+        if osp.isfile(target):
+            raise FileExistsError(f"cannot export: '{target}' is a file")
+        if osp.exists(target) and not overwrite:
+            raise FileExistsError(f"cannot export: '{target}' exists (use overwrite=True)")
+        storage.copy_tree(self.workdir, target, ignore_names={META_DIR})
+        for src in self.sources:
+            with open(osp.join(target, src.name), "wb") as f:
+                f.write(src.code)
+        return target
+
+    def exec(self, cmd=None, *, env=None, echo=True, timeout=None):
+        """Runs a command in the clone's folder and returns an ExecResult.
+
+        cmd:  a command (string or list); default: 'make -f artisan.make'.
+        env:  extra environment variables. Artisan also sets AST_WORKDIR, AST_SOURCES,
+              AST_FLAGS and ARTISAN_TRACE (the trace file read into result.trace).
+        echo: print the command's output while it runs.
+        """
+        if self._discarded:
+            raise StateError("the clone was discarded")
+        if not self._is_clone:
+            raise StateError("only clones can be executed: clone the ast first")
+        if self.has_changes:
+            raise StateError("cannot execute: the ast has uncommitted changes (commit() or reset() first)")
+        if cmd is None:
+            if not osp.isfile(osp.join(self.workdir, MAKEFILE)):
+                raise FileNotFoundError(f"expecting '{MAKEFILE}' in {self.workdir} (or pass cmd=...)")
+            cmd = ["make", "-f", MAKEFILE]
+
+        flags = list(self._user_flags) + ([f"-std={self._std}"] if self._std else [])
+        _env = {"AST_WORKDIR": self.workdir,
+                "AST_SOURCES": shlex.join(s.path for s in self.sources),
+                "AST_FLAGS": shlex.join(flags)}
+        if env:
+            _env.update({k: str(v) for k, v in env.items()})
+        logger.info(f"executing {cmd} in {self.workdir}")
+        trace = osp.join(self.workdir, META_DIR, "trace.jsonl")
+        return execution.run(cmd, cwd=self.workdir, env=_env, trace_path=trace,
+                             echo=echo, timeout=timeout)
 
     def discard(self):
-        if not self.is_discardable:
-            raise RuntimeError("AST is non-discardable! (hint: clone it)")
+        """Deletes a clone's folder."""
+        if not self._is_clone:
+            raise StateError("only clones can be discarded")
+        if not self._discarded:
+            shutil.rmtree(self.workdir, ignore_errors=True)
+            self._discarded = True
+            logger.info(f"discarded {self.workdir}")
 
-        shutil.rmtree(self.source_manager.workdir)
-        print(f"[i] ast discarded: {Fore.LIGHTRED_EX}{self.source_manager.workdir}{Style.RESET_ALL}")
-        del self
-
-    def query(self, select, **kwargs):
-        # self.source is a property of HGRaph, which corresponds to the module
-        return query_visitor(self, vs=self.source, select=select, **kwargs)
-
-    def tree(self, info=None, depth=-1):
-        for source in self.sources:
-            if source.module:
-                source.module.tree(info, depth)
-
-    def parse_pragmas(self, rules=None):
-        self.source_manager.parse_pragmas(rules)
-
-    def parse_attributes(self):
-        self.source_manager.parse_attributes()
-
-    ############################# graph viewing ###
+    # ------------------------------------------------------------ graph viewing
     @staticmethod
     def label_vx(ast, vx):
         cnode = ast[vx]
-        header = cnode.entity
-        extent = cnode.__cursor__.extent
-
-        loc = html.escape("(%d:%d)-(%d:%d)" % (extent.start.line,
-                                               extent.start.column,
-                                               extent.end.line,
-                                               extent.end.column))
-
-        spec = r'<TABLE BORDER="0"><TR><TD ALIGN="CENTER"><B>%s (%d)</B></TD></TR><TR><TD ALIGN="CENTER"><b><FONT COLOR="#BA2E00"> %s</FONT></b></TD></TR> </TABLE>' % (header, vx, loc)
+        r = cnode.range
+        loc = html.escape("(%d:%d)-(%d:%d)" % (r.line_start, r.column_start, r.line_end, r.column_end))
+        spec = (r'<TABLE BORDER="0"><TR><TD ALIGN="CENTER"><B>%s (%d)</B></TD></TR><TR><TD ALIGN="CENTER">'
+                r'<b><FONT COLOR="#BA2E00"> %s</FONT></b></TD></TR> </TABLE>') % (cnode.entity, vx, loc)
         return r'<%s>' % spec
 
     @staticmethod
     def on_hover(ast, elem):
         if type(elem) == int:
             cnode = ast[elem]
-            code = cnode.unparse(align=True)
-
-            print ("========================[cnode: %d]===" % cnode.id)
-            print(terminal_cpp(code))
+            print("========================[cnode: %d]===" % cnode.id)
+            print(terminal_cpp(cnode.unparse(align=True)))
             return True
         return False
 
 
+def _write_meta(workdir, sources, flags, std, defaults):
+    # paths inside the workdir are stored relative to it, so a kept clone can be moved
+    rel = cmdline.relative_paths(flags, workdir)
+    os.makedirs(osp.join(workdir, META_DIR), exist_ok=True)
+    with open(osp.join(workdir, META_DIR, META_FILE), "w") as f:
+        json.dump({"version": 2, "sources": sources, "flags": rel, "std": std,
+                   "defaults": defaults}, f, indent=2)
 
 
+class _TrackPlan:
+    """Follows one node through a commit using exact offset maps."""
 
+    def __init__(self, node):
+        self.node = node
+        self.source = node.__attrs__.source
+        self.entity = node.entity
+        edits = self.source.edits
+        if len(edits) == 0:
+            self.unchanged = True
+            return
+        self.unchanged = False
+        if edits.destroys(node.start, node.end):
+            raise WeaveError(f"tracked node {node.id} ({node.entity} at {node.location}) "
+                             "is removed or cut by a replacement")
+        self.start = edits.map(node.start, "start")
+        self.end = edits.map(node.end, "end")
 
+    def map(self, replacements):
+        self.start = _map_replacements(self.start, "start", replacements)
+        self.end = _map_replacements(self.end, "end", replacements)
 
+    def resolve(self):
+        if self.unchanged:
+            return self.node
+        candidates = [n for n in self.source.cnodes
+                      if n.start == self.start and n.entity == self.entity]
+        if not candidates:
+            raise RuntimeError(f"internal error: cannot find tracked node {self.node.id} "
+                               f"({self.entity}) after commit")
+        exact = [n for n in candidates if n.end == self.end]
+        return (exact or candidates)[0]

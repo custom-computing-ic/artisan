@@ -1,50 +1,153 @@
 # Artisan
 
-Artisan is a program analysis and transformation framework designed to make it easy to **parse, query, instrument, and rewrite source code** using a structured, language-aware representation.
+**Python metaprogramming for C and C++.** Artisan uses Clang to parse your
+code into a graph you can query, rewrites it with plain text edits that Clang
+checks again, and builds and runs the result so you can measure it.
+All of this from short Python scripts.
 
-At its core, Artisan treats textual source code as a graph of connected nodes using the `libclang` library. This enables powerful workflows such as:
+```python
+from artisan import Ast
+import artisan.weaver as weaver
 
-- Static analysis and querying of code structure
-- Source-to-source transformations
-- Program instrumentation and rewriting
-- Building research and production tooling on top of real-world codebases
+ast = Ast("main.cpp")
 
-Artisan is particularly well suited for compiler research, software engineering research, and advanced developer tooling.
+# query: find every loop, and the function it is in
+for row in ast.query("fn{FunctionDecl} => loop{ForStmt}"):
+    print(row.fn.name, row.loop.location)
+
+# instrument: print each function's name when it is called
+with ast.clone() as w:                      # changes are made on a copy
+    for row in w.query("fn{FunctionDecl}", where=lambda fn: fn.body):
+        row.fn.body.weave(weaver.BEGIN, f'printf("{row.fn.name}\\n");')
+    w.commit()                              # apply the changes; Clang checks them
+    print(w.unparse())
+```
+
+```cpp
+void init()
+{
+  printf("init\n");
+  for (int i = 0; i < N; i++)
+  ...
+```
+
+Your files are never touched: changes happen in a clone, a formatted copy of
+the project.
+
+Used for performance analysis and tuning, source-to-source transformation,
+instrumentation and tracing, hardware design flows (e.g. HLS), and compiler
+and program analysis research.
 
 ---
 
-## Key Ideas
+## Why Artisan
 
-### Code as a Graph
-Artisan parses source files into a graph-based intermediate representation. Nodes correspond to syntactic and semantic entities (e.g. AST nodes, statements, expressions), and edges encode relationships such as containment, control flow, and data flow.
+### Query code like a graph
 
-This representation makes it straightforward to:
+Describe the pattern you want and get a table of matches. You can follow
+nesting (`=>`), limit distance, and filter with Python predicates.
 
-- Traverse code structurally
-- Match complex patterns
-- Apply local or global transformations
+```python
+rows = ast.query("fn{FunctionDecl} => outer{ForStmt} => inner{ForStmt}",
+                 where=lambda outer: outer.is_outermost())
+for row in rows:
+    print(row.fn.name, row.outer.location, row.inner.location)
+```
 
-### Query–Transform Workflow
-A typical Artisan workflow looks like this:
+Nodes know their construct: `loop.body`, `loop.condition`, `call.name`,
+`ref.decl`, `ref.shape`, `fn.signature`, `node.enclosing_stmt` and more.
 
-1. **Load source code** into an Artisan project
-2. **Query** the graph to find relevant code patterns
-3. **Transform or instrument** the matched nodes
-4. **Unparse** the modified graph back into source code
+### Rewrite safely
 
-This model scales from small scripts to large multi-file projects.
+- **Originals are read-only.** Analysis can never damage your sources.
+- **Clones** are formatted copies of the whole project. Use them in a
+  `with` block, keep them as versions, or export them.
+- **One weave method** with five positions: `BEFORE`, `AFTER`, `BEGIN`, `END`
+  and `REPLACE`. A statement includes its `;`. Conflicting edits are refused.
+- **Atomic commits.** Edits are applied, formatted and re-parsed by Clang. If
+  any file fails to parse, nothing is written. Nodes can be tracked across
+  commits.
+
+### See through macros
+
+Clang preprocesses the code, so the tree is what the compiler compiles. Artisan
+also remembers what you wrote:
+
+```python
+# for (int i = 0; i < N; i++)   with   #define N 1000
+bound = loop.condition.children[1]
+bound.unparse(), bound.value, bound.macro      # ('N', 1000, 'N')
+```
+
+Constant values come through macros, `constexpr` and `sizeof`. Macro uses can
+be found (`node.is_macro_use`), woven or redefined.
+
+### Any pragma, including the ones Clang ignores
+
+HLS, OpenMP or your own: every `#pragma` is collected from the source with
+its exact text and linked to the code it applies to.
+
+```python
+for p in ast.pragmas:
+    print(p.text, p.words, p.next, p.scope)    # e.g. '#pragma HLS PIPELINE II=1'
+loop.inner_pragmas                             # pragmas inside the loop's body
+```
+
+Pragmas can be replaced, removed or added like any other code.
+
+### Measure, then decide
+
+`exec()` builds and runs a clone with `make`. A standard-library-only C++
+header (`#include <artisan>`) records events, timers and memory sizes. They
+come back to Python as a list of dicts, so a metaprogram can instrument the
+code, run it, read the results and transform the code again.
+
+This script times every outermost loop:
+
+```python
+from artisan import Ast
+import artisan.weaver as weaver
+
+ast = Ast("main.cpp")
+
+with ast.clone() as w: # work on a formatted copy of the project
+    w.module.weave(weaver.BEFORE, "#include <artisan>\n")
+    for row in w.query("fn{FunctionDecl} => loop{ForStmt}",
+                       where=lambda loop: loop.is_outermost()):
+        row.loop.weave(weaver.BEFORE, "{ double ms; { artisan::Timer t(ms);\n")
+        row.loop.weave(weaver.AFTER, '\n} artisan::trace("loop", {{"fn", "%s"}, {"ms", ms}}); }\n'
+                                     % row.fn.name)
+    w.commit()  # apply, format and re-parse: still valid C++
+    result = w.exec()  # build and run with make
+
+print(result.trace)
+# [{'event': 'loop', 'fn': 'init', 'ms': 1.13}, {'event': 'loop', 'fn': 'reduce', 'ms': 0.63}]
+```
+
+### Any language Clang parses
+
+C, C++, CUDA, OpenCL and HIP, configured with ordinary compiler flags:
+`Ast("main.cpp", flags=["-Iinclude", "-DN=64"], std="c++17")` or
+`Ast.from_cmdline("main.cpp -Iinclude -DN=64")`.
 
 ---
 
-## Features
+## Learn Artisan
 
-- Language-aware parsing and unparsing
-- Graph-based program representation
-- Declarative and imperative querying APIs
-- Source-to-source transformation support
-- Instrumentation hooks
-- Command-line interface for batch processing
-- Designed for extensibility and research experimentation
+- **[The Artisan primer](artisan-primer.md)** is the complete guide, from a
+  first metaprogram to a worked profiling example. Jump to:
+  [querying](artisan-primer.md#4-querying) ·
+  [originals and clones](artisan-primer.md#5-originals-and-clones) ·
+  [weaving](artisan-primer.md#6-weaving) ·
+  [macros](artisan-primer.md#7-macros) ·
+  [pragmas](artisan-primer.md#8-pragmas) ·
+  [running code](artisan-primer.md#9-running-code) ·
+  [pitfalls](artisan-primer.md#11-pitfalls) ·
+  [quick reference](artisan-primer.md#12-quick-reference)
+- **[Examples](examples/README.md)** are small runnable scripts, from first
+  queries to instrumentation, macros, pragmas and profiling. Run them all with
+  `python examples/run_examples.py`.
+- **[CHANGELOG](CHANGELOG.md)** lists what is new in 2.0.
 
 ---
 
@@ -59,13 +162,13 @@ bash conda/create-conda-env.sh
 ```
 
 To activate the environment:
+
 ```bash
 conda activate artisan
 ```
 
-The script installs Artisan in
-editable mode. Pass a name to use a different environment, for example
-`bash conda/create-conda-env.sh artisan-dev`.
+The script installs Artisan in editable mode. Pass a name to use a different
+environment, for example `bash conda/create-conda-env.sh artisan-dev`.
 
 Alternatively, create the environment and install its activation scripts in
 two steps:
@@ -82,7 +185,7 @@ Then activate it with `conda activate artisan`.
 For a published build, create an environment with the package:
 
 ```bash
-conda create -n my-artisan -c ckiddo74 -c conda-forge python=3.12 artisan=1.5
+conda create -n my-artisan -c ckiddo74 -c conda-forge python=3.12 artisan=2.0
 conda activate my-artisan
 ```
 
@@ -90,103 +193,93 @@ Alternatively, add `artisan` to your project's `environment.yml` with the
 `ckiddo74` and `conda-forge` channels. Choose a Python version supported by
 the published builds.
 
-
 ---
 
-## Quick Start
+## Try it
 
-Here is a minimal example showing the typical Artisan workflow:
+With the environment activated, from the repository root:
 
-```python
-from artisan import *
-
-ast = Ast('hello-world.cpp')
-
-# Query the code graph
-for node in sm.query("Function"):
-    print(node.name)
-```
-
-You can then apply transformations or instrumentation to the matched nodes and write the modified code back to disk.
-
----
-
-## Examples
-
-Artisan comes with hands-on examples in the `examples/` directory:
-
-- **intro/** – Core concepts and basic usage
-- **intermediate/** – More advanced queries and transformations
-- **workflow/** – End-to-end workflows and project structuring
-- **runtime/** – Runtime instrumentation and execution support
-- **advanced/** – Internal APIs, extensibility, and research use cases
-
-Start here:
+**1. Run the tests** (about 20 seconds):
 
 ```bash
-cd examples
+python -m pip install pytest
+python -m pytest tests                    # everything
+python -m pytest tests/test_macros.py     # one feature
+python -m pytest tests -k pragma          # tests whose name matches
 ```
 
-See [examples/README.md](examples/README.md) for the available examples. Run
-the Python examples with `python examples/run_examples.py` from the repository
-root; configure the selection in `examples/examples.yml`.
+The suite covers loading, the tree, queries, macros, pragmas, weaving,
+commits, clones and execution, including the C++ runtime. Tests that need
+`make` or a compiler are skipped when those are unavailable. See
+[tests/README.md](tests/README.md) for what each file covers.
 
----
-
-## Tests
-
-With the development environment activated, install pytest and run the tests from
-the repository root:
+**2. Run all the examples**. Each one runs in a temporary copy of its folder:
 
 ```bash
-python -m pytest tests
+python examples/run_examples.py
 ```
 
-The example-based tests use libclang and `clang-format`. Integration tests also
-require `make` and Artisan's configured Conda compiler; those checks are skipped when the respective tool is
-unavailable. See [tests/README.md](tests/README.md) for details.
+Choose which ones to run in `examples/examples.yml` (`include`/`exclude`
+patterns such as `intermediate/*`).
+
+**3. Try one example by hand.** Examples read the code next to them, so run
+them from their folder:
+
+```bash
+cd examples/intro/query
+python query1.py                          # find and print loops
+```
+
+A suggested path:
+
+| Step | Example | Shows |
+|---|---|---|
+| 1 | `intro/query/` | finding code patterns |
+| 2 | `intro/loop/`, `intro/functions/` | properties of loops and functions |
+| 3 | `intermediate/instrumentation/` | weaving code on a clone |
+| 4 | `intermediate/macros/` | macros: values, uses, configuration, weaving |
+| 5 | `intermediate/pragmas/` | pragmas and the code they apply to |
+| 6 | `workflow/` | clones, versions and commits, step by step |
+| 7 | `advanced/exec/` | instrument, build, run and read the trace |
+
+Running an example never modifies its folder: changes happen in clones, which
+live in temporary folders. [examples/README.md](examples/README.md) lists
+every example.
 
 ---
+
 ## Project Structure
 
 ```
 artisan/
-├── artisan/              # Core Python package
-│   ├── ast.py
-│   ├── cnode.py
-│   ├── query.py
-│   ├── instrumentation.py
-│   └── ...
-├── examples/             # Step-by-step examples
-├── conda/                # Conda build and environment files
-├── pyproject.toml
-└── README.md
+├── artisan/                  # the Python package
+│   ├── ast.py                # Ast: load, query, clone, commit, export, exec
+│   ├── cnode.py              # nodes: structure, values, unparse, weave
+│   ├── weaver.py             # weave positions and pending edits
+│   ├── pragma.py             # pragma collection
+│   ├── source_manager.py     # parsing and the node index
+│   ├── query.py              # the query language
+│   ├── execution.py          # running clones and reading the trace
+│   └── assets/cpp/include/   # the C++ runtime header (<artisan>)
+├── examples/                 # runnable examples
+├── tests/                    # pytest suite
+├── conda/                    # Conda build and environment files
+├── artisan-primer.md         # the guide
+└── CHANGELOG.md
 ```
-
----
-
-## Use Cases
-
-- Static analysis and program understanding
-- Automated refactoring tools
-- Code instrumentation for profiling or tracing
-- Research prototypes for compilers and program analysis
-- Teaching and experimentation with program representations
 
 ---
 
 ## License
 
-This project is licensed under the terms of the included LICENSE file.
-
----
+This project is licensed under the terms of the included [LICENSE](LICENSE) file.
 
 ## Contributing
 
-Contributions are welcome. The project is structured to encourage experimentation and extension—feel free to open issues or submit pull requests for bug fixes, improvements, or new ideas.
-
----
+Contributions are welcome. Open an issue or a pull request for bug fixes,
+improvements or new ideas.
 
 ## Acknowledgements
 
-Artisan is designed as a research-friendly platform, drawing inspiration from compiler infrastructures and graph-based program analysis tools.
+Artisan is designed as a research-friendly platform, drawing inspiration from
+compiler infrastructures and graph-based program analysis tools.

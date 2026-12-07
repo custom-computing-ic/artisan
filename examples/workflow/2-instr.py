@@ -1,28 +1,15 @@
 from artisan import *
+import artisan.weaver as weaver
 
-# instrumentation cannot be performed on the original code:
-# we must first clone it.
-
+# Changing code: weave on a clone. The clone is a formatted copy of the
+# project in a temporary folder, deleted when the 'with' block ends.
 ast = Ast("main.cpp")
 
-ast0 = ast.clone()
+with ast.clone() as w:
+    w.module.weave(weaver.BEFORE, "// begin\n")
+    w.module.weave(weaver.AFTER, "\n// end")
 
-# instrument
-ast0.sources[0].module.instrument(action=Action.before, code="// begin\n")
-ast0.sources[0].module.instrument(action=Action.after, code="\n// end")
+    print(w.unparse(changes=True))   # preview the pending weaves
 
-#print(ast0.unparse(changes = True))  # we can check the changes without commiting
-
-ast0.commit()  # commit change, ast will be changed
-
-ast0.discard() # we can discard when not needed
-
-
-
-
-
-
-
-
-
-
+    w.commit()                       # re-parse and write the clone's files
+    print(w.unparse())

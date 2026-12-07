@@ -8,11 +8,11 @@ from heterograph.algorithm.dfs import dfs_traversal, StopSearch
 from heterograph.utils.display import terminal_cpp
 from heterograph.utils.notebook import is_notebook
 
-from artisan.unparser import pretty_print, unparse
+from artisan.unparser import pretty_print
 from artisan.query import query_visitor
-from artisan.utils import token_id, shape_type
-from artisan.instrumentation import CodeInstrument
-from artisan.action import Action
+from artisan.utils import token_id, shape_type, evaluate
+from artisan.weaver import Weave, _EditSet
+from artisan.errors import WeaveError
 
 class CNode:
     class Location:
@@ -49,6 +49,9 @@ class CNode:
             setattr(self.__attrs__, attr,  attrs[attr])
         setattr(self, '__cursor__', cursor)
 
+    def __repr__(self):
+        return f"<{self.entity} {self.id} {self.location}>"
+
     @property
     def id(self):
         return self.__attrs__.id
@@ -78,13 +81,80 @@ class CNode:
     def srcname(self):
         return self.__attrs__.srcname
 
+    # ------------------------------------------------------------ extent
     @property
-    def pragmas(self):
-        return self.__attrs__.pragmas
+    def _start0(self):
+        # Clang's extent (expansion offsets: a node from a macro covers the macro use)
+        if self.__cursor__.kind == ci.CursorKind.TRANSLATION_UNIT:
+            return 0
+        return self.__cursor__.extent.start.offset
 
     @property
-    def attributes(self):
-        return self.__attrs__.attributes
+    def _end0(self):
+        if self.__cursor__.kind == ci.CursorKind.TRANSLATION_UNIT:
+            return len(self.__attrs__.source.code)
+        return self.__cursor__.extent.end.offset
+
+    @property
+    def start(self):
+        """Byte offset where the node starts in its module's text."""
+        return self.__attrs__.start
+
+    @property
+    def end(self):
+        """Byte offset where the node ends (after its ';' for statements)."""
+        return self.__attrs__.end
+
+    @property
+    def is_stmt(self):
+        """True if the node is a statement or declaration in its own right: an element
+        of a block, file, namespace or record, or the body of a loop, if or switch."""
+        return self.__attrs__.is_stmt
+
+    @property
+    def macro(self):
+        """Name of the macro this node was expanded from, or None."""
+        return self.__attrs__.macro
+
+    @property
+    def is_macro_use(self):
+        """True for the node that stands for a whole macro use: 'N' in 'i < N', or
+        'SQUARE(x[i])'. The nodes below it are inside the expansion: they have the same
+        macro, no text of their own, and cannot be woven."""
+        return self.__attrs__.macro_root
+
+    @property
+    def value(self):
+        """The value of a constant expression (int, float or str), or None.
+        Works through macros: for 'i < N' with '#define N 3', the bound's value is 3."""
+        return evaluate(self.__cursor__)
+
+    # ------------------------------------------------------------ structure
+    @property
+    def enclosing_stmt(self):
+        """The node itself if it is a statement, else its nearest statement ancestor (or None)."""
+        node = self
+        while node is not None and not node.is_stmt:
+            node = node.parent
+        return node
+
+    @property
+    def enclosing_block(self):
+        """The node itself if it is a block ({ }), else its nearest block ancestor (or None)."""
+        node = self
+        while node is not None and node.entity != "CompoundStmt":
+            node = node.parent
+        return node
+
+    @property
+    def pragmas(self):
+        """Pragmas placed right before this node (OpenMP style), in source order."""
+        return [p for p in self.__attrs__.source.pragmas if p.next is self]
+
+    @property
+    def inner_pragmas(self):
+        """Pragmas placed directly inside this node's block (Vitis HLS style), in source order."""
+        return [p for p in self.__attrs__.source.pragmas if p.scope is self]
 
     @property
     def location(self):
@@ -93,10 +163,13 @@ class CNode:
 
     @property
     def range(self):
-        clang_extent = self.__cursor__.extent
-        range = CNode.Range(self.srcname, clang_extent.start.line, clang_extent.start.column,
-                                          clang_extent.end.line, clang_extent.end.column)
-        return range
+        """Line and column of start and end (the end is exclusive): the same extent as
+        node.start and node.end, so it includes a statement's ';', and a node inside a
+        macro expansion covers the macro use."""
+        source = self.__attrs__.source
+        line_start, column_start = source.position(self.start)
+        line_end, column_end = source.position(self.end)
+        return CNode.Range(self.srcname, line_start, column_start, line_end, column_end)
 
     @property
     def tag(self):
@@ -260,34 +333,92 @@ class CNode:
     def spelling(self):
         return self.__cursor__.spelling
 
-    # replace is a dict {node: 'code-replacement'}
+    @property
+    def is_stale(self):
+        """True once the node's source was re-parsed (by commit): query again, or use
+        commit(track=...) to get the new node."""
+        return self.__attrs__.generation != self.__attrs__.source.generation
+
+    def _check_current(self):
+        if self.is_stale:
+            from artisan.errors import StateError
+            raise StateError(f"{self.entity} {self.id} is stale: its source was re-parsed by commit() "
+                             "(query again, or use commit(track=...))")
+
     def unparse(self, changes=False, align=False, replace=None):
-        ast = self.ast
+        """Returns the node's source text. changes=True includes pending weaves;
+        replace={node: code} previews replacements without weaving them; align=True
+        formats the result with clang-format."""
+        self._check_current()
+        source = self.__attrs__.source
         if replace:
+            edits = _EditSet()
             if changes:
-                instr = ast.instr.clone()
-            else:
-                instr = CodeInstrument()
-            for r in replace:
-                instr.apply(cnode=r, action=Action.replace, code=replace[r])
-            code = unparse(self, instrument=instr)
+                edits.edits = list(source.edits.edits)
+                edits._seq = source.edits._seq
+            for node, code in replace.items():
+                edits.replace(node.start, node.end, code, f"{node.entity} {node.id}")
         elif changes:
-           code = unparse(self, instrument=ast.instr)
+            edits = source.edits
         else:
-           code = unparse(self)
+            edits = None
 
+        if edits is None:
+            code = source.code[self.start:self.end]
+        else:
+            code = edits.apply(source.code, self.start, self.end)
+        code = code.decode("utf-8")
         if align:
-            code = pretty_print(code)
-
-        # BUG: is_notebook() returns True when importing hls4ml
-        # if is_notebook():
-        #     code = terminal_cpp(code)
-
+            code = pretty_print(code, source.name)
         return code
 
-    def instrument(self, action, **kwargs):
+    def weave(self, pos, code):
+        """Weaves code relative to this node. pos is one of artisan.weaver's BEFORE, AFTER,
+        BEGIN, END, REPLACE (or its string value, e.g. 'before'):
+        BEFORE / AFTER: just outside the node (after its ';' for statements);
+        BEGIN / END: just inside its braces (a block, or a node whose body is a block);
+        REPLACE: replaces the node ('' removes it).
+        Weaves are pending until ast.commit(); only clones can be woven."""
+        pos = Weave.parse(pos)
         ast = self.ast
-        ast.instr.apply(self, action=action, **kwargs)
+        ast._check_writable()
+        self._check_current()
+        what = f"{self.entity} {self.id} ({self.location})"
+        if self.macro is not None and not self.is_macro_use:
+            raise WeaveError(f"cannot weave {what}: it is inside the expansion of macro '{self.macro}'")
+        edits = self.__attrs__.source.edits
+        code = str(code)
+        if pos == Weave.BEFORE:
+            edits.insert(self.start, code, what)
+        elif pos == Weave.AFTER:
+            edits.insert(self.end, code, what)
+        elif pos == Weave.REPLACE:
+            edits.replace(self.start, self.end, code, what)
+        else:
+            block = self._block()
+            if block is None:
+                raise WeaveError(f"cannot weave '{pos}' on {what}: it has no braced body "
+                                 "(use a block, or a function or loop with a block body)")
+            src = self.__attrs__.source.code
+            if src[block.start:block.start + 1] != b"{" or src[block._end0 - 1:block._end0] != b"}":
+                raise WeaveError(f"cannot weave '{pos}' on {what}: cannot find its braces")
+            if pos == Weave.BEGIN:
+                edits.insert(block.start + 1, code, what)
+            else:
+                edits.insert(block._end0 - 1, code, what)
+
+    def _block(self):
+        if self.entity == "CompoundStmt":
+            return self
+        if self.entity == "IfStmt":
+            return None     # ambiguous: use .body or .elsebody
+        try:
+            body = getattr(self, "body", None)
+        except RuntimeError:
+            body = None
+        if body is not None and body.entity == "CompoundStmt":
+            return body
+        return None
 
     def query(self, select, **kwargs):
         ast = self.ast
@@ -338,7 +469,12 @@ class CNode:
 
     @property
     def tokens(self):
-        return self.__cursor__.get_tokens()
+        """Clang tokens of the node's text (iterator)."""
+        tu = self.__cursor__.translation_unit
+        f = ci.File.from_name(tu, self.__attrs__.source.path)
+        start = ci.SourceLocation.from_offset(tu, f, self.start)
+        end = ci.SourceLocation.from_offset(tu, f, self.end)
+        return tu.get_tokens(extent=ci.SourceRange.from_locations(start, end))
 
     def help(self, filter:str="*", v:int=0):
         from artisan.factory.engine import info_entity

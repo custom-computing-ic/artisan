@@ -5,8 +5,13 @@ if [[ $# -ne 1 ]]; then
     exit 1
 fi
 prefix=$1
+
+# Use the base conda install (set by conda's shell setup), not a 'conda' found on
+# PATH: an active environment with its own conda (e.g. conda-build) would list and
+# create environments inside itself.
+conda_exe=${CONDA_EXE:-conda}
 if [[ "$prefix" != /* ]]; then
-    prefix=$(conda env list | awk -v name="$prefix" '$1 == name {print $NF; exit}')
+    prefix=$("$conda_exe" env list | awk -v name="$prefix" '$1 == name {print $NF; exit}')
 fi
 if [[ ! -d "$prefix/conda-meta" ]]; then
     echo "Conda environment not found: $1" >&2

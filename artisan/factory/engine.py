@@ -202,7 +202,7 @@ def to_cnode(cursor, attrs):
 
     # default attributes passed from source_manager, such as 'ast', 'id', etc.
     _attrs = attrs.copy()
-    _attrs.update({'entity': entity, 'ancestry': ancestry, 'pragmas': None, 'attributes': None})
+    _attrs.update({'entity': entity, 'ancestry': ancestry})
 
     cnode = cls()
 

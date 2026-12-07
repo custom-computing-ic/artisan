@@ -1,17 +1,11 @@
-#!/usr/bin/env artisan
+#!/usr/bin/env python3
 
 from artisan import *
 
 ast = Ast('main.cpp')
 
-# to enable pragmas, we need to invoke the following Ast method:
-ast.parse_pragmas()
-
-# by default, all pragmas are associated to the corresponding module.
-pragmas = ast.sources[0].module.pragmas
-
-for pragma in pragmas:
-    # Each pragma has the format: ([token list], token_start, token_end)
-    print(f"{pragma[0]} => {pragma[1]}")
-
-
+# Artisan collects every pragma from the source, including pragmas that Clang
+# does not know (e.g. '#pragma HLS ...').
+for p in ast.pragmas:
+    # .text is the exact source text, .words the tokens after 'pragma'
+    print(f"line {p.line}: {p.text!r} => {p.words}")
