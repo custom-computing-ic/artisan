@@ -153,3 +153,167 @@ def test_new_pragmas_are_woven_as_code(ast):
         w.commit()
         loop = first(w, "ForStmt")
         assert "#pragma HLS UNROLL factor=2" in [p.text for p in loop.inner_pragmas]
+
+
+# ---------------------------------------------------------------- pragma IDs
+
+def test_pragma_ids(ast):
+    m = ast.module.id
+    assert [p.id for p in ast.pragmas] == [f"p{k}@{m}" for k in range(8)]
+    p = by_word(ast, "PIPELINE")
+    assert ast[p.id] is p
+    assert p.id in repr(p)
+
+
+def test_pragma_ids_are_counted_per_source(project):
+    project({"a.cpp": "#pragma a0\n#pragma a1\nint x;\n", "b.cpp": "#pragma b0\nint y;\n"})
+    ast = Ast(["a.cpp", "b.cpp"])
+    a, b = ast.sources["a.cpp"].module.id, ast.sources["b.cpp"].module.id
+    assert a != b
+    assert [p.id for p in ast.pragmas] == [f"p0@{a}", f"p1@{a}", f"p0@{b}"]
+    assert ast[f"p0@{b}"].words == ["b0"]
+
+
+@pytest.mark.parametrize("bad", ["p8@0", "p0@999", "p0", "x0@0", "p-1@0"])
+def test_unknown_pragma_id(ast, bad):
+    with pytest.raises(KeyError):
+        ast[bad]
+
+
+def test_pragma_ids_are_reproducible_after_commit(ast):
+    with ast.clone(keep=True) as w:
+        by_word(w, "ivdep").weave("replace", "")
+        w.commit()
+        ids = [(p.id, p.text) for p in w.pragmas]
+        assert [i for i, _ in ids] == [f"p{k}@{w.module.id}" for k in range(7)]
+        assert w["p2@%d" % w.module.id].text == "#pragma HLS PIPELINE II=1"
+        assert [(p.id, p.text) for p in Ast.open(w.workdir).pragmas] == ids
+        w.discard()
+
+
+def test_tree_shows_pragmas_in_their_block(ast, capsys):
+    import re
+    ast.tree()
+    lines = [re.sub(r"\x1b\[[0-9;]*m", "", l) for l in capsys.readouterr().out.splitlines()]
+    shown = [l for l in lines if ":Pragma " in l]
+    assert [l.split(":Pragma ")[0].split()[-1] for l in shown] == [p.id for p in ast.pragmas]
+    m = ast.module.id
+    # file level, before the function; the loop pragma inside the loop body, first
+    pipe = by_word(ast, "PIPELINE")
+    k = next(i for i, l in enumerate(lines) if f"{pipe.id}:Pragma p.cpp:6 #pragma HLS PIPELINE II=1" in l)
+    assert "CompoundStmt" in lines[k - 1] and lines[k + 1].strip().startswith("├─")
+    assert lines[1].strip() == f"├─ p0@{m}:Pragma p.cpp:1 #pragma once_in_a_while file level"
+    # a subtree shows only its own pragmas
+    first(ast, "ForStmt").tree()
+    out = capsys.readouterr().out
+    assert pipe.id in out and f"p1@{m}" not in out
+
+
+def test_pragma_ids_follow_the_module_ids_after_commit(project):
+    # a commit in a.cpp adds nodes, so b.cpp's module ID (and its pragma IDs) move,
+    # exactly as a fresh load of the committed files would number them
+    project({"a.cpp": "#pragma a0\nvoid f(int n) { for (int i = 0; i < n; i++) {} }\n",
+             "b.cpp": "#pragma b0\nint y;\n#pragma b1\n"})
+    with Ast(["a.cpp", "b.cpp"]).clone(keep=True) as w:
+        old = w["p1@%d" % w.sources["b.cpp"].module.id]
+        a = w.sources["a.cpp"].module.id
+        first(w, "ForStmt").weave("begin", "int t = 0; t++;")
+        w.commit()
+        b = w.sources["b.cpp"].module.id
+        assert [p.id for p in w.pragmas] == [f"p0@{a}", f"p0@{b}", f"p1@{b}"]
+        assert w[f"p1@{b}"].words == ["b1"] and w[f"p1@{b}"] is not old
+        fresh = Ast.open(w.workdir)
+        assert [(p.id, p.text) for p in fresh.pragmas] == [(p.id, p.text) for p in w.pragmas]
+        w.discard()
+
+
+def test_node_ids_and_pragma_ids_do_not_clash(ast):
+    p = ast.pragmas[0]
+    assert ast[0] is ast.module and ast[p.id] is p
+    with pytest.raises(KeyError):
+        ast["0"]                       # a node ID is an int, not a string
+
+
+def test_pragma_weaves_go_on_their_own_lines(ast):
+    with ast.clone() as w:
+        pipe = by_word(w, "PIPELINE")
+        pipe.weave("before", "#pragma HLS before")
+        pipe.weave("after", "#pragma HLS after")
+        by_word(w, "INLINE").weave("replace", "#pragma HLS INLINE")
+        w.commit()
+        loop = first(w, "ForStmt")
+        assert [p.text for p in loop.inner_pragmas] == [
+            "#pragma HLS before", "#pragma HLS PIPELINE II=1", "#pragma HLS after"]
+        assert by_word(w, "INLINE").text == "#pragma HLS INLINE"
+        assert all(p.next is loop.body.children[0] for p in loop.inner_pragmas)
+
+
+def test_inline_pragma_weaves_are_exact(ast):
+    with ast.clone() as w:
+        pipe = by_word(w, "PIPELINE")
+        pipe.weave("after", " rewind", inline=True)      # continues the pragma's line
+        by_word(w, "INLINE").weave("before", "/*x*/", inline=True)
+        changed = w.unparse(changes=True)
+        assert "#pragma HLS PIPELINE II=1 rewind\n" in changed
+        assert "/*x*/#pragma HLS INLINE off" in changed
+        w.commit()
+        assert by_word(w, "PIPELINE").words == ["HLS", "PIPELINE", "II", "=", "1", "rewind"]
+
+
+def test_an_inline_pragma_after_a_pragma_is_absorbed(ast):
+    # inline=True is exact: the woven text becomes part of the pragma's line
+    with ast.clone() as w:
+        by_word(w, "omp").weave("after", "#pragma extra", inline=True)
+        w.commit()
+        assert "#pragma extra" not in [p.text for p in w.pragmas]
+        assert by_word(w, "omp").text == "#pragma omp parallel for#pragma extra"
+
+
+def test_woven_pragmas_get_next_and_scope(ast):
+    with ast.clone() as w:
+        loop = first(w, "ForStmt")
+        loop.weave("before", "#pragma omp simd")
+        loop.weave("begin", "#pragma HLS UNROLL")
+        w.commit()
+        loop = first(w, "ForStmt")
+        assert by_word(w, "simd").next is loop and by_word(w, "simd").scope is first(w, "FunctionDecl")
+        assert by_word(w, "UNROLL").scope is loop
+        assert [p.words[-1] for p in loop.pragmas] == ["for", "ivdep", "simd"]
+
+
+def test_old_pragma_objects_are_stale_after_commit(ast):
+    with ast.clone() as w:
+        p = by_word(w, "PIPELINE")
+        old_id, old_text = p.id, p.text
+        assert not p.is_stale
+        first(w, "ForStmt").weave("before", "int t = 0;")
+        w.commit()
+        assert p.is_stale and "(stale)" in repr(p)
+        assert w[old_id] is not p and w[old_id].text == old_text and not w[old_id].is_stale
+        with pytest.raises(StateError, match="stale"):
+            p.text                     # its offsets point into the old code
+        with pytest.raises(StateError, match="stale"):
+            p.weave("replace", "")
+
+
+def test_tree_depth_limits_pragmas(ast, capsys):
+    ast.tree(depth=1)
+    out = capsys.readouterr().out
+    m = ast.module.id
+    assert f"p0@{m}:" in out and f"p7@{m}:" in out              # file level
+    assert by_word(ast, "PIPELINE").id not in out                # nested
+    struct = first(ast, "StructDecl")
+    struct.tree()
+    assert by_word(ast, "pack_member").id in capsys.readouterr().out
+
+
+def test_tree_on_a_clone_shows_committed_pragmas(ast, capsys):
+    import re
+    with ast.clone() as w:
+        first(w, "ForStmt").weave("begin", "#pragma HLS woven")
+        w.tree()
+        assert "#pragma HLS woven" not in capsys.readouterr().out   # still pending
+        w.commit()
+        w.tree()
+        out = re.sub(r"\x1b\[[0-9;]*m", "", capsys.readouterr().out)
+        assert f"{by_word(w, 'woven').id}:Pragma p.cpp:" in out and "#pragma HLS woven" in out

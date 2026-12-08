@@ -61,6 +61,41 @@ def test_pragmas_collect_and_replace(example_project):
         assert len(w.pragmas) == 3
 
 
+
+def test_pragma_ids_and_tree(example_project, capsys):
+    # pragmas4.py
+    example_project("intermediate/pragmas")
+    ast = Ast("main.cpp")
+    m = ast.module.id
+    assert [p.id for p in ast.pragmas] == [f"p{k}@{m}" for k in range(4)]
+    assert all(ast[p.id] is p for p in ast.pragmas)
+    foo = ast.query("fn{FunctionDecl}", where=lambda fn: fn.name == "foo")[0].fn
+    foo.tree(depth=2)
+    out = capsys.readouterr().out
+    assert f"p1@{m}:" in out and "#pragma artisan loop" in out
+    assert f"p0@{m}:" not in out                 # file level: not inside foo
+
+
+def test_pragmas_added_as_code(example_project):
+    # pragmas5.py
+    example_project("intermediate/pragmas")
+    with Ast("main.cpp").clone() as w:
+        for row in w.query("loop{ForStmt}", where=lambda loop: loop.is_outermost()):
+            row.loop.weave(BEFORE, "#pragma omp parallel for reduction(+:k)")
+        for row in w.query("loop{ForStmt}", where=lambda loop: loop.is_innermost()):
+            row.loop.weave(BEGIN, "#pragma HLS PIPELINE II=1")
+        for p in w.pragmas:
+            if p.words[1] == "another":
+                p.weave(AFTER, " (reviewed)", inline=True)
+        w.commit()
+        texts = [p.text for p in w.pragmas]
+        assert texts.count("#pragma omp parallel for reduction(+:k)") == 2
+        assert "#pragma artisan another pragma (reviewed)" in texts
+        for row in w.query("loop{ForStmt}", where=lambda loop: loop.is_outermost()):
+            assert row.loop.pragmas[-1].words[:2] == ["omp", "parallel"]
+        for row in w.query("loop{ForStmt}", where=lambda loop: loop.is_innermost()):
+            assert [p.text for p in row.loop.inner_pragmas] == ["#pragma HLS PIPELINE II=1"]
+
 def test_function_tokens(example_project):
     example_project("advanced/tokens")
     fn = Ast("main.cpp").query("fn{FunctionDecl}")[0].fn

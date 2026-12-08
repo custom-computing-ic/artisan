@@ -158,6 +158,9 @@ except ParseError as e:
         print(d)
 ```
 
+File names in diagnostics are relative to the workdir (like source names);
+files outside it, such as headers found through `-I`, keep their absolute path.
+
 A missing source raises `FileNotFoundError`. Warnings are ignored.
 
 ### 2.5 Progress messages
@@ -208,7 +211,7 @@ node.spelling    # Clang's spelling (e.g. a declaration's name)
 node.type        # Clang type (clang.cindex.Type) or None
 ```
 
-`ast[id]` returns the node with that id.
+`ast[id]` returns the node with that id (pragmas have string IDs, section 8.1).
 
 Entities form a hierarchy. A `ForStmt` is also a `loop`, a `stmt` and a
 `node`:
@@ -238,6 +241,9 @@ node.is_innermost()     # no descendant of the same entity
 ast.tree()              # print the whole tree
 node.tree(depth=2)      # print a subtree
 ```
+
+`tree` also lists each pragma (section 8) in the block that contains it, in
+source order, e.g. `├─ p2@0:Pragma p.cpp:6 #pragma HLS PIPELINE II=1`.
 
 The tree describes containment, not control flow or data flow.
 
@@ -480,7 +486,8 @@ with ast.clone() as v1:
 ### 6.1 The weave method
 
 ```python
-node.weave(pos, code)
+node.weave(pos, code)                 # on its own lines (the default)
+node.weave(pos, code, inline=True)    # exactly as given
 ```
 
 The position comes first. The positions live in `artisan.weaver`:
@@ -520,6 +527,32 @@ position raises `WeaveError`.
   /* after */
 ```
 
+By default the code goes on its **own lines**: Artisan adds a newline before
+and after it, and the commit's formatter re-indents it. A directive
+(`#pragma`, `#define`, ...) or a `//` comment runs to the end of its line, so
+without the newlines it would absorb the code that follows it:
+
+```python
+loop.weave(BEGIN, "#pragma HLS PIPELINE II=1")    # safe: no newlines needed
+loop.weave(BEFORE, "// hot loop")
+```
+
+With `inline=True` the code is inserted exactly as given, on the same line as
+its neighbours, and keeping it valid is up to you:
+
+```python
+loop.weave(BEFORE, "/*x*/", inline=True)          # /*x*/for (...)
+loop.weave(BEFORE, "// x", inline=True)           # // xfor (...): the loop is now a comment
+```
+
+The newlines are whitespace, so they never change the meaning of C or C++
+code. Two cases get none: the replacement text of a `MacroDefinition` (it is
+inside a `#define` line, section 7.6) and an empty replacement (a removal).
+The formatter keeps one empty line, so weaves stacked at one position are
+separated by an empty line, and a comment woven inside an expression stays on
+its own line (clang-format keeps the line break after a comment); use
+`inline=True` where the layout matters.
+
 `BEGIN` and `END` work on a `{ }` block, and on a node whose body is a block:
 a function definition or a loop. On an `if`, use `.body` or `.elsebody`.
 
@@ -535,8 +568,8 @@ s = g(n) + 1;
 ```
 
 ```python
-call.weave(AFTER, "/*A*/")                      # s = g(n)/*A*/ + 1;
-call.enclosing_stmt.weave(AFTER, " log();")     # s = g(n) + 1; log();
+call.weave(AFTER, "/*A*/", inline=True)         # s = g(n)/*A*/ + 1;
+call.enclosing_stmt.weave(AFTER, "log();")      # s = g(n) + 1;  then log(); on the next line
 ```
 
 Use `enclosing_stmt` to place a statement around the statement that contains
@@ -574,9 +607,11 @@ Woven code does not need to be indented: the formatter does it.
 
 ### 6.5 Nodes after a commit
 
-A commit replaces the changed sources' trees. Nodes queried before it are
-**stale**: weaving or unparsing them raises `StateError`. Query again, or ask
-the commit to follow the nodes you need:
+A commit rebuilds the tree and numbers its nodes again from 0, in source order,
+as loading the files would: the same code always has the same node IDs, however
+it was reached. Every node queried before the commit (in any source) is
+**stale**: weaving or unparsing it raises `StateError`. Query again, or ask the
+commit to follow the nodes you need:
 
 ```python
 loops = [r.l for r in w.query("l{ForStmt}")]
@@ -587,6 +622,11 @@ loops = w.commit(track=loops)      # the same loops in the new tree, in order
 Tracking uses the exact positions of the edits and of the formatter's
 changes. A tracked node that a replacement removes or cuts through raises
 `WeaveError` (before anything is committed).
+
+Pragmas are collected again as well: their IDs (section 8.1) are renumbered,
+and every pragma object from before the commit is stale. `track` follows nodes
+only; look pragmas up again (`ast.pragmas`, `node.inner_pragmas`, `ast[p_id]`;
+section 8.4).
 
 ### 6.6 Conflicts
 
@@ -755,6 +795,21 @@ for p in ast.pragmas:
     p.text      # '#pragma HLS PIPELINE II=1' (exact source text)
     p.words     # ['HLS', 'PIPELINE', 'II', '=', '1']
     p.line
+    p.id        # 'p3@0': the 4th pragma (from 0) of the source whose module node is 0
+```
+
+`ast[p.id]` returns the pragma (an unknown ID raises `KeyError`). Like node IDs,
+pragma IDs depend only on the code and the source order, and `commit()`
+renumbers them (section 8.4).
+
+`tree()` shows each pragma in the block that contains it, among the nodes, in
+source order:
+
+```
+ 5:CompoundStmt main.cpp:4:30 ⟼  13:2
+   ├─ 6:DeclStmt main.cpp:5:[4➼14]
+   ├─ p1@0:Pragma main.cpp:7 #pragma artisan loop (c: 3, d: test)
+   ├─ 9:ForStmt main.cpp:8:4 ⟼  11:21
 ```
 
 ### 8.2 Where a pragma applies
@@ -807,9 +862,68 @@ with ast.clone() as w:
     w.commit()
 ```
 
-A pragma runs to the end of its line, so code woven `AFTER` it should start
-with a newline. New pragmas are woven as code, e.g.
-`loop.weave(BEFORE, "#pragma HLS UNROLL\n")`.
+New pragmas are woven as code, at the position their convention expects.
+Weaves go on their own lines (section 6.1), so no newlines are needed:
+
+```python
+from artisan.weaver import BEFORE, BEGIN
+
+with ast.clone() as w:
+    # OpenMP style: before the loop it applies to (it becomes the pragma's next)
+    for row in w.query("l{ForStmt}", where=lambda l: l.is_outermost()):
+        row.l.weave(BEFORE, "#pragma omp parallel for")
+    # HLS style: inside the loop's body (the loop becomes the pragma's scope)
+    for row in w.query("l{ForStmt}", where=lambda l: l.is_innermost()):
+        row.l.weave(BEGIN, "#pragma HLS PIPELINE II=1")
+    w.commit()
+```
+
+`BEGIN` on a loop whose body is a single statement adds the braces. Several
+pragmas woven at one position keep the call order:
+
+```python
+loop.weave(BEGIN, "#pragma HLS PIPELINE II=1")
+loop.weave(BEGIN, "#pragma HLS UNROLL factor=2")
+```
+
+```cpp
+for (...)
+{
+#pragma HLS PIPELINE II=1
+
+#pragma HLS UNROLL factor=2
+
+  ...
+```
+
+`p.weave(pos, code, inline=True)` inserts exactly as given; `AFTER` then
+continues the pragma's own line, which is a way to add clauses:
+
+```python
+p.weave(AFTER, " rewind", inline=True)     # #pragma HLS PIPELINE II=1 rewind
+p.weave(AFTER, "#pragma x", inline=True)   # #pragma HLS PIPELINE II=1#pragma x: one pragma
+```
+
+### 8.4 Pragmas after a commit
+
+A commit collects the pragmas again, with new `next` and `scope` links and IDs
+renumbered from 0 in each source: woven pragmas get IDs like any other. Pragma
+objects from before the commit are **stale**: `p.is_stale` is true, and
+`p.text` or `p.weave` raise `StateError` (their offsets point into the old
+code). `commit(track=...)` follows nodes only, so look pragmas up again:
+
+```python
+p_id = p.id
+w.commit()
+p.is_stale            # True
+w.pragmas             # all of them, collected again
+loop.inner_pragmas    # through a node (query or track the node first)
+w[p_id]               # the pragma that now has this ID: the same pragma only if
+                      # no pragma was added or removed before it
+```
+
+The examples in `examples/intermediate/pragmas/` cover collecting, `next` and
+`scope`, IDs and `tree()`, replacing pragmas and adding new ones.
 
 ---
 
@@ -941,8 +1055,8 @@ file names.
 
 **Weaving the original.** Originals are read-only. Clone first.
 
-**Reusing nodes after a commit.** They are stale. Query again or use
-`commit(track=...)`.
+**Reusing nodes or pragmas after a commit.** They are stale. Query again or
+use `commit(track=...)`; look pragmas up again (section 8.4).
 
 **Reusing nodes of the original in a clone.** They belong to another ast, and
 the clone's code is formatted differently. Query the clone.
@@ -968,8 +1082,9 @@ errors (`ParseError`) or parses a different program than the compiler sees.
 
 **Executing with pending edits.** Commit (or reset) first.
 
-**Code after a pragma.** A pragma runs to the end of its line; start code
-woven after it with a newline.
+**Inline weaves next to directives and `//` comments.** With `inline=True`,
+a woven `#pragma` or `// comment` absorbs the code that follows it on the
+line. Use the default (own lines) for them.
 
 ---
 
@@ -1006,7 +1121,7 @@ node.enclosing_stmt, node.enclosing_block
 node.value, node.macro, node.is_macro_use, node.type, node.shape, node.spelling, node.tokens
 node.pragmas, node.inner_pragmas
 node.unparse(changes=False, align=False, replace=None)
-node.query(...), node.tree(), node.weave(pos, code), node.is_stale
+node.query(...), node.tree(), node.weave(pos, code, *, inline=False), node.is_stale
 ```
 
 ### Weave positions
@@ -1019,7 +1134,9 @@ from artisan import Weave        # the StrEnum behind them
 ### Pragmas
 
 ```python
-p.text, p.words, p.line, p.next, p.scope, p.weave(pos, code)
+p.id, p.text, p.words, p.line, p.next, p.scope, p.is_stale
+p.weave(pos, code, *, inline=False)
+ast["p3@0"]                      # the pragma with that ID
 ```
 
 ### Common queries
@@ -1040,5 +1157,5 @@ p.text, p.words, p.line, p.next, p.scope, p.weave(pos, code)
 |---|---|
 | `ParseError` | Clang reports errors (loading, commit) |
 | `WeaveError` | weaving an original, an invalid position, a missing block, a macro expansion, an overlapping edit, a destroyed tracked node |
-| `StateError` | cloning, exporting or executing with pending edits; executing an original; using a stale node or a discarded clone |
+| `StateError` | cloning, exporting or executing with pending edits; executing an original; using a stale node or pragma, or a discarded clone |
 | `FileNotFoundError`, `FileExistsError` | missing sources or makefile; existing clone or export target |

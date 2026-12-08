@@ -15,6 +15,7 @@ import html
 import json
 import os
 import os.path as osp
+import re
 import shlex
 import shutil
 import tempfile
@@ -34,6 +35,7 @@ from artisan.weaver import _map_replacements
 META_DIR = ".artisan"
 META_FILE = "ast.json"
 MAKEFILE = "artisan.make"
+_PRAGMA_ID = re.compile(r"p(\d+)@(\d+)")
 
 
 class Ast(hgraph.HGraph):
@@ -135,6 +137,15 @@ class Ast(hgraph.HGraph):
         return [p for src in self.sources for p in src.pragmas]
 
     def __getitem__(self, idx):
+        """The node with ID idx (an int), or the pragma with ID idx ('p<k>@<module id>')."""
+        if isinstance(idx, str):
+            m = _PRAGMA_ID.fullmatch(idx)
+            if m:
+                k, module_id = int(m[1]), int(m[2])
+                for source in self.sources:
+                    if source.module.id == module_id and k < len(source.pragmas):
+                        return source.pragmas[k]
+            raise KeyError(f"cannot find pragma: {idx}")
         cnode = self.sources.idx_vx.get(idx)
         if cnode is None:
             raise KeyError(f"cannot find cnode: {idx}")
@@ -242,7 +253,9 @@ class Ast(hgraph.HGraph):
     def commit(self, *, track=None):
         """Applies the pending weaves: re-parses the changed sources, formats them and
         writes them to the clone's folder. If any source fails to parse, ParseError is
-        raised and nothing changes.
+        raised and nothing changes. On success the whole tree is rebuilt with node IDs
+        numbered from 0 in source order (as when loading the files), so every node
+        queried before the commit is stale.
 
         track: nodes of this ast; returns the corresponding nodes after the commit.
         """
@@ -274,8 +287,9 @@ class Ast(hgraph.HGraph):
         for (src, tu, code, _) in parsed:
             with open(src.path, "wb") as f:
                 f.write(code)
-        for (src, tu, code, _) in parsed:
-            sm.install(src, tu, code)
+        if parsed:
+            # renumber the whole tree, so node IDs depend only on the code
+            sm.rebuild({src: (tu, code) for (src, tu, code, _) in parsed})
 
         if track is not None:
             return [plan.resolve() for plan in plans]
@@ -379,10 +393,10 @@ class _TrackPlan:
         self.source = node.__attrs__.source
         self.entity = node.entity
         edits = self.source.edits
+        self.start = node.start
+        self.end = node.end
         if len(edits) == 0:
-            self.unchanged = True
-            return
-        self.unchanged = False
+            return                       # unchanged source: same offsets, new node
         if edits.destroys(node.start, node.end):
             raise WeaveError(f"tracked node {node.id} ({node.entity} at {node.location}) "
                              "is removed or cut by a replacement")
@@ -394,8 +408,6 @@ class _TrackPlan:
         self.end = _map_replacements(self.end, "end", replacements)
 
     def resolve(self):
-        if self.unchanged:
-            return self.node
         candidates = [n for n in self.source.cnodes
                       if n.start == self.start and n.entity == self.entity]
         if not candidates:

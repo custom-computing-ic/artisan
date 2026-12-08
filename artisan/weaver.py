@@ -39,6 +39,19 @@ REPLACE = Weave.REPLACE
 __all__ = ["BEFORE", "AFTER", "BEGIN", "END", "REPLACE"]
 
 
+def own_lines(code, inline=False, in_directive=False):
+    """Woven code goes on its own lines by default: newlines are added before and after
+    it, and clang-format tidies them at commit. This keeps a woven directive or '//'
+    comment from absorbing the code that follows it on the same line. inline=True
+    inserts the code exactly as given. No newlines are added inside a preprocessor
+    line (in_directive), where a newline would end the directive, or to an empty
+    replacement (a removal)."""
+    code = str(code)
+    if inline or in_directive or code == "":
+        return code
+    return "\n" + code + "\n"
+
+
 class _Edit:
     __slots__ = ("start", "end", "code", "seq")
 

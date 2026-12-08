@@ -11,8 +11,9 @@ from heterograph.utils.notebook import is_notebook
 from artisan.unparser import pretty_print
 from artisan.query import query_visitor
 from artisan.utils import token_id, shape_type, evaluate
-from artisan.weaver import Weave, _EditSet
+from artisan.weaver import Weave, _EditSet, own_lines
 from artisan.errors import WeaveError
+from artisan.pragma import Pragma
 
 class CNode:
     class Location:
@@ -357,7 +358,8 @@ class CNode:
                 edits.edits = list(source.edits.edits)
                 edits._seq = source.edits._seq
             for node, code in replace.items():
-                edits.replace(node.start, node.end, code, f"{node.entity} {node.id}")
+                edits.replace(node.start, node.end, own_lines(code, False, node._in_directive),
+                              f"{node.entity} {node.id}")
         elif changes:
             edits = source.edits
         else:
@@ -372,13 +374,15 @@ class CNode:
             code = pretty_print(code, source.name)
         return code
 
-    def weave(self, pos, code):
+    def weave(self, pos, code, *, inline=False):
         """Weaves code relative to this node. pos is one of artisan.weaver's BEFORE, AFTER,
         BEGIN, END, REPLACE (or its string value, e.g. 'before'):
         BEFORE / AFTER: just outside the node (after its ';' for statements);
         BEGIN / END: just inside its braces (a block, or a node whose body is a block);
         REPLACE: replaces the node ('' removes it).
-        Weaves are pending until ast.commit(); only clones can be woven."""
+        The code goes on its own lines (newlines before and after it; the commit formats
+        them away), so directives and '//' comments are safe; inline=True inserts it
+        exactly as given. Weaves are pending until ast.commit(); only clones can be woven."""
         pos = Weave.parse(pos)
         ast = self.ast
         ast._check_writable()
@@ -387,7 +391,7 @@ class CNode:
         if self.macro is not None and not self.is_macro_use:
             raise WeaveError(f"cannot weave {what}: it is inside the expansion of macro '{self.macro}'")
         edits = self.__attrs__.source.edits
-        code = str(code)
+        code = own_lines(code, inline, self._in_directive)
         if pos == Weave.BEFORE:
             edits.insert(self.start, code, what)
         elif pos == Weave.AFTER:
@@ -406,6 +410,11 @@ class CNode:
                 edits.insert(block.start + 1, code, what)
             else:
                 edits.insert(block._end0 - 1, code, what)
+
+    @property
+    def _in_directive(self):
+        # a macro definition's text ('N 8') is inside its '#define' line
+        return self.entity == "MacroDefinition"
 
     def _block(self):
         if self.entity == "CompoundStmt":
@@ -430,28 +439,32 @@ class CNode:
 
 
     def tree(self, info=None, depth=-1):
-        def pre(g, vx, inh):
+        """Prints the subtree. Pragmas are listed in the block that contains them, among
+        its children in source order, as 'p<k>@<module id>:Pragma <text>'."""
+        pragmas = {}
+        for p in self.__attrs__.source.pragmas:
+            pragmas.setdefault(p._container.id, []).append(p)
 
-            if depth != -1 and inh > depth:
-                return inh
+        def show(item, level):
+            if depth != -1 and level > depth:
+                return
+            indent = " " * (3 * level) + "├─" if level > 0 else ""
+            if isinstance(item, Pragma):
+                print(f"{Fore.LIGHTRED_EX}{indent} {item.id}:{Fore.LIGHTBLUE_EX}Pragma"
+                      f"{Fore.LIGHTBLACK_EX} {item.srcname}:{item.line} {item.text}{Style.RESET_ALL}")
+                return
+            info_str = info(item) if info else str(item.range)
+            print(f"{Fore.LIGHTRED_EX}{indent} {item.id}:{Fore.LIGHTBLUE_EX}{item.entity}"
+                  f"{Fore.LIGHTBLACK_EX} {info_str}{Style.RESET_ALL}")
+            pending = list(pragmas.get(item.id, []))   # in source order
+            for child in item.children:                # children keep their order
+                while pending and pending[0].start < child.start:
+                    show(pending.pop(0), level + 1)
+                show(child, level + 1)
+            for p in pending:
+                show(p, level + 1)
 
-            self = g[vx]
-            if inh > 0:
-                indent = " " * (3*inh) + "├─"
-            else:
-                indent = ""
-
-            if info:
-                info_str = info(self)
-            else:
-                info_str = str(self.range)
-
-            print(f"{Fore.LIGHTRED_EX}{indent} {self.id}:{Fore.LIGHTBLUE_EX }{self.entity}{Fore.LIGHTBLACK_EX} {info_str}{Style.RESET_ALL}")
-
-            return inh+1
-
-
-        self.dfs_traversal(pre=pre, inh=0)
+        show(self, 0)
 
     def overlaps(self, node)->bool:
         self_tokens = set([token_id(t) for t in self.tokens ])

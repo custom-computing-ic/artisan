@@ -111,6 +111,31 @@ def test_parse_error_has_diagnostics(project):
     assert any("undefined_symbol" in d and ":1:" in d for d in info.value.diagnostics)
 
 
+def test_parse_error_paths_are_relative_to_the_workdir(project):
+    project({"src/bad.cpp": '#include "k.h"\nint v = K + undefined_symbol;\n', "src/k.h": "#define K 1\nint h = nope;\n"})
+    with pytest.raises(ParseError) as info:
+        Ast("src/bad.cpp", workdir=".")
+    assert info.value.srcname == "src/bad.cpp"
+    assert any(d.startswith("src/bad.cpp:2:") for d in info.value.diagnostics)
+    assert any(d.startswith("src/k.h:2:") for d in info.value.diagnostics)   # headers too
+
+
+def test_parse_error_paths_outside_the_workdir_stay_absolute(project):
+    root = project({"inc/k.h": "int h = nope;\n", "src/a.cpp": '#include "k.h"\n'})
+    with pytest.raises(ParseError) as info:
+        Ast("src/a.cpp", flags=["-Iinc"])
+    assert any(d.startswith(f"{root}/inc/k.h:1:") for d in info.value.diagnostics)
+
+
+def test_commit_parse_error_paths_are_relative_to_the_clone(project):
+    project({"main.cpp": "int f() { return 0; }\n"})
+    with Ast("main.cpp").clone() as w:
+        first(w, "ReturnStmt").weave("before", "this is not C++;")
+        with pytest.raises(ParseError) as info:
+            w.commit()
+        assert info.value.diagnostics[0].startswith("main.cpp:")
+
+
 def test_warnings_are_not_errors(project):
     project({"w.cpp": "int f() { int unused; return 0; }\n"})
     Ast("w.cpp", flags=["-Wall"])

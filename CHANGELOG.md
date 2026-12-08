@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.1
+
+- `commit()` renumbers the nodes from 0 in source order, as loading the files does: the same code always has the same node IDs. Every node queried before a commit is stale, including nodes of unchanged sources (`commit(track=...)` follows them). Graph-level properties (`ast.pmap[key]`) are kept.
+- `ParseError` diagnostics give file names relative to the workdir; files outside it keep their absolute path.
+- Woven code goes on its own lines by default (a newline before and after it; the commit formats them): a woven `#pragma` or `// comment` can no longer absorb the code that follows it, which before could happen silently. `weave(pos, code, inline=True)` (nodes and pragmas) inserts exactly as given, as 2.0 did. No newlines are added to a `MacroDefinition` replacement or to a removal.
+- Pragma IDs: `p.id` is `'p<k>@<module id>'` (the k-th pragma of the source whose module node has that ID), and `ast['p2@0']` returns the pragma. Like node IDs, pragma IDs depend only on the code and the source order, and `commit()` renumbers them.
+- Stale pragmas: `p.is_stale`; after a commit, `p.text` and `p.weave` on a pragma from before it raise `StateError` (in 2.0, `p.text` silently read the new code at the old offsets).
+- `ast.tree()` / `node.tree()` list pragmas in the block that contains them, in source order (`p2@0:Pragma p.cpp:6 #pragma ...`).
+
 ## 2.0
 
 - `Ast(sources, flags=[...], std=..., defaults=True, workdir=...)` and `Ast.from_cmdline(str)`. No implicit `sys.argv`; any language libclang supports.
