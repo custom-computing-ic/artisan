@@ -17,7 +17,7 @@ fixtures in `conftest.py`), so files in the repository are never touched.
 | `test_macros.py` | macro-expanded nodes, `node.value`, `node.macro`, weaving around and inside expansions |
 | `test_lifecycle.py` | read-only originals, `clone`/`with`/`keep`/`Ast.open`, include remapping, `export`, `discard`, state errors |
 | `test_weave.py` | the five positions, the statement rule, conflicts, preview, atomic `commit`, stale nodes, tracking |
-| `test_pragmas.py` | token-based collection (unknown pragmas), `next`/`scope`, node views, weaving, formatting |
+| `test_pragmas.py` | token-based collection (unknown pragmas), `next`/`scope`, node views, IDs and `ast[id]`, `tree()`, weaving (own lines and `inline=True`), staleness after commit, formatting |
 | `test_exec.py` | `exec`, environment, `ExecResult`, the trace file, the C++ runtime header |
 | `test_misc.py` | public API, logging, no `chdir`, repr/help |
 | `test_examples_*.py` | behaviour exercised by the examples in `examples/` |

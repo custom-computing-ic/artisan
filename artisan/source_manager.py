@@ -164,12 +164,17 @@ class SourceManager:
         for diag in tu.diagnostics:
             if diag.severity >= 3:
                 loc = diag.location
-                fname = loc.file.name if loc.file else source.name
+                fname = self._display_path(loc.file.name) if loc.file else source.name
                 errors.append(f"{fname}:{loc.line}:{loc.column}: "
                               f"{DIAGNOSTIC_SEVERITY[diag.severity].lower()}: {diag.spelling}")
         if errors:
             raise ParseError(source.name, errors)
         return tu
+
+    def _display_path(self, path):
+        """Paths inside the workdir are shown relative to it (as source names are)."""
+        rel = osp.relpath(osp.abspath(path), self.workdir)
+        return path if rel == ".." or rel.startswith(".." + osp.sep) else rel
 
     def install(self, source, tu, code: bytes):
         """Replaces the nodes of a source with those of a parsed translation unit."""
@@ -188,6 +193,31 @@ class SourceManager:
         code = self.read(source) if code is None else code
         tu = self.parse(source, code)
         self.install(source, tu, code)
+
+    def rebuild(self, parsed):
+        """Rebuilds the whole tree after a commit, numbering the nodes from 0 in source
+        order, so node IDs depend only on the code (as when the files are loaded).
+
+        parsed: {source: (tu, code)} for the re-parsed sources; the other sources keep
+        their translation unit and code. Every node of the previous tree becomes stale.
+        Graph-level properties (ast.pmap[key] with a non-element key) are kept.
+        """
+        ast = self.ast
+        graph_props = dict(ast.pmap)
+        vstyle = ast.vstyle
+        ast.read_only = False
+        ast.erase()                       # also resets the vertex ID counter
+        ast.vstyle = vstyle
+        for key, value in graph_props.items():
+            ast.pmap[key] = value
+        ast.read_only = True
+        self.sources.idx_vx.clear()
+        for source in self.sources:
+            tu, code = parsed.get(source, (source.translation_unit, source.code))
+            self.sources._by_tu.pop(source.translation_unit, None)
+            source._cursor_index = {}
+            source.cnodes = None          # detached: the graph is already empty
+            self.install(source, tu, code)
 
     def remove(self, source):
         ast = self.ast

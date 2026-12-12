@@ -7,8 +7,8 @@ Artisan records where each pragma is, not what it means:
 OpenMP-style pragmas apply to p.next; Vitis HLS-style pragmas apply to p.scope."""
 import clang.cindex as ci
 
-from artisan.weaver import Weave
-from artisan.errors import WeaveError
+from artisan.weaver import Weave, own_lines
+from artisan.errors import WeaveError, StateError
 
 CK = ci.CursorKind
 
@@ -19,20 +19,37 @@ CONTAINER_KINDS = {CK.COMPOUND_STMT, CK.TRANSLATION_UNIT, CK.NAMESPACE, CK.LINKA
 
 
 class Pragma:
-    def __init__(self, source, start, end, line, words):
+    def __init__(self, source, start, end, line, words, index=0):
         self.source = source
+        self.index = index      # position among the pragmas of its source
+        # 'p<index>@<module id>': unique in the ast and, like node IDs, reproducible
+        # (it depends only on the code and the source order); renumbered by commit
+        self.id = f"p{index}@{source.module.id}"
         self.start = start      # byte offset of '#'
         self.end = end          # end of the (logical) line, newline excluded
         self.line = line
         self.words = words      # tokens after 'pragma', e.g. ['HLS', 'PIPELINE', 'II', '=', '1']
         self.next = None
         self.scope = None
+        self._container = None  # the block (or module, record, ...) the pragma sits in
         self.generation = source.generation
 
     @property
     def text(self):
         """The exact source text, e.g. '#pragma HLS PIPELINE II=1'."""
+        self._check_current()
         return self.source.code[self.start:self.end].decode("utf-8")
+
+    @property
+    def is_stale(self):
+        """True once the pragma's source was re-parsed (by commit): look it up again
+        (ast.pragmas, node.inner_pragmas, ast[p.id])."""
+        return self.generation != self.source.generation
+
+    def _check_current(self):
+        if self.is_stale:
+            raise StateError(f"pragma {self.id} at line {self.line} is stale: its source was "
+                             "re-parsed by commit()")
 
     @property
     def srcname(self):
@@ -42,14 +59,14 @@ class Pragma:
     def ast(self):
         return self.source.module.ast
 
-    def weave(self, pos, code):
-        """Weaves code relative to the pragma: 'before', 'after' or 'replace'
-        ('after' inserts right after the pragma text, on the same line)."""
+    def weave(self, pos, code, *, inline=False):
+        """Weaves code relative to the pragma: 'before', 'after' or 'replace'. The code
+        goes on its own lines; inline=True inserts it exactly as given ('after' then
+        continues the pragma's line)."""
         pos = Weave.parse(pos)
+        code = own_lines(code, inline)
         self.ast._check_writable()
-        if self.generation != self.source.generation:
-            from artisan.errors import StateError
-            raise StateError(f"pragma at line {self.line} is stale: its source was re-parsed by commit()")
+        self._check_current()
         edits = self.source.edits
         what = f"pragma '{self.text}'"
         if pos == Weave.BEFORE:
@@ -62,7 +79,9 @@ class Pragma:
             raise WeaveError(f"'{pos}' is not valid for a pragma: use 'before', 'after' or 'replace'")
 
     def __repr__(self):
-        return f"<Pragma {self.srcname}:{self.line} {self.text!r}>"
+        if self.is_stale:
+            return f"<Pragma {self.id} {self.srcname}:{self.line} (stale)>"
+        return f"<Pragma {self.id} {self.srcname}:{self.line} {self.text!r}>"
 
 
 def _logical_line_end(code: bytes, p: int):
@@ -101,7 +120,7 @@ def collect_pragmas(source):
             while j < len(tokens) and tokens[j].extent.start.offset < end:
                 words.append(tokens[j].spelling)
                 j += 1
-            pragmas.append(Pragma(source, start, end, line, words))
+            pragmas.append(Pragma(source, start, end, line, words, len(pragmas)))
             prev_line = tokens[j - 1].location.line
             i = j
             continue
@@ -111,6 +130,7 @@ def collect_pragmas(source):
     module = source.module
     for p in pragmas:
         container = _innermost_container(module, p.start)
+        p._container = container
         parent = container.parent
         if container.__cursor__.kind == CK.COMPOUND_STMT and parent is not None \
            and parent.__cursor__.kind != CK.COMPOUND_STMT:

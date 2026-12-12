@@ -15,7 +15,7 @@
 ## Intermediate
 * `unparse/`: translating AST nodes to source-code
 * `instrumentation/`: weaving code on a clone
-* `pragmas/`: pragmas and their next/scope links
+* `pragmas/`: collecting pragmas, their next/scope links, IDs and `tree()`, replacing them and adding new ones
 * `macros/`: macros in the tree, definitions and uses, configuration flags, weaving
 * `pmaps/`: property maps
 

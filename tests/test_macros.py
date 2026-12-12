@@ -118,8 +118,8 @@ def test_weave_inside_an_expansion_is_refused(ast):
         inner = m.descendants
         assert inner and all(n.macro == "M" for n in inner)
         with pytest.raises(WeaveError, match="macro 'M'"):
-            inner[0].weave("replace", "0")
-        m.weave("before", "/*bound*/")   # the macro use itself is fine
+            inner[0].weave("replace", "0", inline=True)
+        m.weave("before", "/*bound*/", inline=True)   # the macro use itself is fine
         assert "j < /*bound*/M" in w.unparse(changes=True)
 
 
