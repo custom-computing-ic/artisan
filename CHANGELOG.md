@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.2
+
+- Edit tracking: `clone.stats()` returns token counts from code 0 (the clone as `clone()` first wrote it) to the latest commit: `original` (tokens of code 0), `woven` (tokens of the current code that weaves wrote and that survive), `deleted` (code-0 tokens that a replacement removed) and `retyped` (woven tokens that reproduce the code-0 tokens they replaced, aligned within each replacement by longest common subsequence). Tokens are libclang's, without comments. Counts are taken at `commit()`, follow the code through the edits and clang-format exactly (as `commit(track=)` does for nodes), carry over to a clone of a clone, and are saved in `.artisan/`. `stats()` on an original raises `StateError`.
+- `.artisan/ast.json` is version 3 (adds the tracking). `Ast.open()` still opens a 2.1 clone, whose `stats()` raises `StateError`; it refuses a clone written by a newer Artisan.
+- Example `examples/advanced/stats`: annotating a loop versus retyping its function body.
+
 ## 2.1
 
 - `commit()` renumbers the nodes from 0 in source order, as loading the files does: the same code always has the same node IDs. Every node queried before a commit is stale, including nodes of unchanged sources (`commit(track=...)` follows them). Graph-level properties (`ast.pmap[key]`) are kept.

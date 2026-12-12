@@ -24,7 +24,7 @@ import clang.cindex as ci
 from heterograph import hgraph
 from heterograph.utils.display import terminal_cpp
 
-from artisan import cmdline, execution, storage
+from artisan import cmdline, execution, storage, tracking
 from artisan.errors import StateError, WeaveError
 from artisan.log import logger
 from artisan.query import query_visitor
@@ -35,6 +35,7 @@ from artisan.weaver import _map_replacements
 META_DIR = ".artisan"
 META_FILE = "ast.json"
 MAKEFILE = "artisan.make"
+META_VERSION = 3        # 3: edit tracking (Artisan 2.2)
 _PRAGMA_ID = re.compile(r"p(\d+)@(\d+)")
 
 
@@ -73,11 +74,18 @@ class Ast(hgraph.HGraph):
             raise FileNotFoundError(f"not an Artisan clone (missing {META_DIR}/{META_FILE}): {workdir}")
         with open(meta_path) as f:
             meta = json.load(f)
+        version = meta.get("version", 0)
+        if version > META_VERSION:
+            raise StateError(f"the clone was written by a newer Artisan ({META_DIR}/{META_FILE} "
+                             f"version {version}; this Artisan reads up to {META_VERSION}): {workdir}")
         ast = cls.__new__(cls)
         hgraph.HGraph.__init__(ast)
         flags = cmdline.absolute_paths(meta["flags"], workdir)
         ast._setup([osp.join(workdir, s) for s in meta["sources"]], flags, meta.get("std"),
                    meta.get("defaults", True), workdir, is_clone=True, keep=True)
+        tracks = meta.get("tracking")       # absent before version 3: not tracked
+        if tracks is not None:
+            ast._tracking = {name: tracking.Track.from_json(t) for name, t in tracks.items()}
         return ast
 
     def _setup(self, paths, user_flags, std, defaults, workdir, *, is_clone, keep):
@@ -88,6 +96,7 @@ class Ast(hgraph.HGraph):
         self._is_clone = is_clone
         self._keep = keep
         self._discarded = False
+        self._tracking = None     # {source name: tracking.Track}; None: not tracked
         flags = list(self._user_flags)
         if self._defaults:
             flags += cmdline.default_flags()
@@ -234,17 +243,29 @@ class Ast(hgraph.HGraph):
         logger.info(f"cloning {self.workdir} -> {target}")
         try:
             storage.copy_tree(self.workdir, target, ignore_names={META_DIR})
+            replacements = {}
             for src in self.sources:
+                code, replacements[src.name] = format_code(src.code, src.name)
                 with open(osp.join(target, src.name), "wb") as f:
-                    f.write(format_code(src.code, src.name)[0])
+                    f.write(code)
 
             flags = cmdline.remap_paths(self._user_flags, self.workdir, target)
-            _write_meta(target, [s.name for s in self.sources], flags, self._std, self._defaults)
-
             new = Ast.__new__(Ast)
             hgraph.HGraph.__init__(new)
             new._setup([osp.join(target, s.name) for s in self.sources], flags, self._std,
                        self._defaults, target, is_clone=True, keep=keep)
+
+            # tracking: a clone of an original starts at code 0; a clone of a clone
+            # carries its parent's tracking forward (an untracked clone stays untracked)
+            if not self._is_clone:
+                new._tracking = {s.name: tracking.Track.start(tracking.tokens(s))
+                                 for s in new.sources}
+            elif self._tracking is not None:
+                new._tracking = {
+                    s.name: self._tracking[s.name].advance(
+                        tracking.tokens(s), [], replacements[s.name], tracking.tokens(n))
+                    for s, n in zip(self.sources, new.sources)}
+            new._write_meta()
         except BaseException:
             shutil.rmtree(target, ignore_errors=True)
             raise
@@ -284,16 +305,49 @@ class Ast(hgraph.HGraph):
                 if src is plan.source:
                     plan.map(replacements)
 
+        tracks = None
+        if self._tracking is not None:
+            tracks = dict(self._tracking)
+            for (src, tu, code, replacements) in parsed:
+                tracks[src.name] = tracks[src.name].advance(
+                    tracking.tokens(src), src.edits.edits, replacements,
+                    tracking.tokens(src, tu, code))
+
         for (src, tu, code, _) in parsed:
             with open(src.path, "wb") as f:
                 f.write(code)
         if parsed:
             # renumber the whole tree, so node IDs depend only on the code
             sm.rebuild({src: (tu, code) for (src, tu, code, _) in parsed})
+            if tracks is not None:
+                self._tracking = tracks
+                self._write_meta()
 
         if track is not None:
             return [plan.resolve() for plan in plans]
         return None
+
+    def stats(self):
+        """Edit tracking of a clone, as token counts from code 0 (the clone of the
+        original, as clone() first wrote it) to the latest commit:
+
+            original: tokens of code 0
+            woven:    tokens of the current code that weaves wrote
+            deleted:  tokens of code 0 that replacements removed
+            retyped:  woven tokens that reproduce the code-0 tokens they replaced
+                      (part of both woven and deleted)
+
+        Tokens are libclang's, without comments. Pending weaves are not counted.
+        """
+        if not self._is_clone:
+            raise StateError("stats() needs a clone: an original has no edits to count")
+        if self._tracking is None:
+            raise StateError("the clone has no edit tracking (it was cloned before Artisan 2.2)")
+        total = {"original": 0, "woven": 0, "deleted": 0, "retyped": 0}
+        for track in self._tracking.values():
+            for key, value in track.counts().items():
+                total[key] += value
+        return total
 
     def reset(self):
         """Discards the pending weaves."""
@@ -356,6 +410,20 @@ class Ast(hgraph.HGraph):
             self._discarded = True
             logger.info(f"discarded {self.workdir}")
 
+    def _write_meta(self):
+        # paths inside the workdir are stored relative to it, so a kept clone can be moved
+        workdir = self.workdir
+        meta = {"version": META_VERSION,
+                "sources": [s.name for s in self.sources],
+                "flags": cmdline.relative_paths(self._user_flags, workdir),
+                "std": self._std, "defaults": self._defaults,
+                "tracking": None if self._tracking is None else
+                            {name: t.to_json() for name, t in self._tracking.items()}}
+        os.makedirs(osp.join(workdir, META_DIR), exist_ok=True)
+        with open(osp.join(workdir, META_DIR, META_FILE), "w") as f:
+            json.dump(meta, f, indent=2)
+
+
     # ------------------------------------------------------------ graph viewing
     @staticmethod
     def label_vx(ast, vx):
@@ -374,15 +442,6 @@ class Ast(hgraph.HGraph):
             print(terminal_cpp(cnode.unparse(align=True)))
             return True
         return False
-
-
-def _write_meta(workdir, sources, flags, std, defaults):
-    # paths inside the workdir are stored relative to it, so a kept clone can be moved
-    rel = cmdline.relative_paths(flags, workdir)
-    os.makedirs(osp.join(workdir, META_DIR), exist_ok=True)
-    with open(osp.join(workdir, META_DIR, META_FILE), "w") as f:
-        json.dump({"version": 2, "sources": sources, "flags": rel, "std": std,
-                   "defaults": defaults}, f, indent=2)
 
 
 class _TrackPlan:

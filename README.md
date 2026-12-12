@@ -36,6 +36,9 @@ Nodes know their construct: `loop.body`, `loop.condition`, `call.name`,
 - **Atomic commits.** Edits are applied, formatted and re-parsed by Clang. If
   any file fails to parse, nothing is written. Nodes can be tracked across
   commits.
+- **Edits are measured.** `clone.stats()` counts, in tokens, how much of the
+  code the weaves wrote, how much of the original they removed, and how much
+  of what they wrote merely retyped the code it replaced.
 
 ### See through macros
 

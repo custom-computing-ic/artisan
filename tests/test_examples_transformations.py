@@ -116,3 +116,20 @@ def test_track_nodes_across_commit(example_project):
         assert len(tracked) == len(loops)
         assert all(node.entity == "ForStmt" and not node.is_stale for node in tracked)
         assert "removed" in w.unparse()
+
+
+def test_stats_annotate_versus_regenerate(example_project):
+    example_project("advanced/stats")
+    with Ast("kernel.cpp").clone() as w:
+        loop = w.query("l{ForStmt}")[0].l
+        loop.body.weave(BEGIN, "#pragma HLS PIPELINE II=1")
+        w.commit()
+        annotated = w.stats()
+    with Ast("kernel.cpp").clone() as w:
+        fn = w.query("fn{FunctionDecl}")[0].fn
+        fn.body.weave(REPLACE, "{ for (int i = 0; i < N; i++) {\n#pragma HLS PIPELINE II=1\n"
+                               "out[i] = a[i] * b[i]; } }")
+        w.commit()
+        regenerated = w.stats()
+    assert annotated == {"original": 58, "woven": 7, "deleted": 0, "retyped": 0}
+    assert regenerated == {"original": 58, "woven": 40, "deleted": 33, "retyped": 33}

@@ -23,6 +23,7 @@
 * `tokens/`: accessing tokens
 * `exec/`: running a clone and reading its trace
 * `tracking/`: following nodes across a commit
+* `stats/`: measuring how much of a clone the weaves wrote (`stats()`)
 
 ## Runtime
 * `memory/`: recording allocation sizes with the Artisan C++ runtime

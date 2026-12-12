@@ -457,8 +457,8 @@ Query the clone, rather than reusing nodes of the original.
 A clone of a clone works the same way, which is how you keep a version while
 continuing to change another (section 5.4).
 
-A clone stores its sources and flags in `.artisan/ast.json`, which is how
-`Ast.open` rebuilds it.
+A clone stores its sources, flags and edit tracking (section 6.7) in
+`.artisan/ast.json`, which is how `Ast.open` rebuilds it.
 
 ### 5.3 Ending a clone
 
@@ -638,6 +638,38 @@ section 8.4).
 
 To replace nested constructs, use `RSet.disjoint` to pick non-overlapping
 rows, commit, and query again.
+
+### 6.7 Measuring the edits
+
+A clone tracks which of its tokens the weaves wrote, from **code 0**: the clone
+of an original as `clone()` first wrote it (formatted, braces added), never the
+files the original was loaded from. `stats()` returns four token counts:
+
+```python
+w.stats()   # {'original': 58, 'woven': 40, 'deleted': 33, 'retyped': 33}
+```
+
+| Key | Counts |
+|---|---|
+| `original` | tokens of code 0 |
+| `woven` | tokens of the current code that weaves wrote |
+| `deleted` | tokens of code 0 that a `REPLACE` removed |
+| `retyped` | woven tokens that reproduce the code-0 tokens they replaced (part of both `woven` and `deleted`) |
+
+- Tokens are libclang's, without comments, so formatting never changes a count.
+- Only what survives counts: code woven and later replaced is no longer woven,
+  and replacing woven code does not add to `deleted`. The current code always
+  has `original - deleted + woven` tokens.
+- `retyped` lines up, within each `REPLACE`, the new tokens against the tokens
+  they displace (longest common subsequence). Rewriting a body to add one
+  pragma retypes the rest of it; annotating through `BEGIN` retypes nothing.
+  Retyping code that was itself retyped keeps it retyped.
+- Tokens clang-format adds at the edge of a weave, such as the braces around a
+  woven statement, belong to that weave.
+- Counts are taken at `commit()`: pending weaves do not count.
+- A clone of a clone inherits its parent's counts; `Ast.open` restores them.
+- `stats()` on an original raises `StateError`, as it does on a clone made
+  before Artisan 2.2, which has no tracking (the clone still opens and works).
 
 ---
 
@@ -1106,7 +1138,7 @@ ast.sources, ast.module, ast.workdir, ast.flags, ast.std, ast.is_clone
 ast[id], ast.query(...), ast.find(source, line, column), ast.tree()
 ast.unparse(changes=False, align=False), ast.pragmas, ast.has_changes
 ast.clone(name=None, *, keep=False, overwrite=False)
-ast.commit(*, track=None), ast.reset()
+ast.commit(*, track=None), ast.reset(), ast.stats()
 ast.export(path, *, overwrite=False), ast.exec(cmd=None, *, env=None, echo=True, timeout=None)
 ast.discard()
 ```
@@ -1157,5 +1189,5 @@ ast["p3@0"]                      # the pragma with that ID
 |---|---|
 | `ParseError` | Clang reports errors (loading, commit) |
 | `WeaveError` | weaving an original, an invalid position, a missing block, a macro expansion, an overlapping edit, a destroyed tracked node |
-| `StateError` | cloning, exporting or executing with pending edits; executing an original; using a stale node or pragma, or a discarded clone |
+| `StateError` | cloning, exporting or executing with pending edits; executing an original; using a stale node or pragma, or a discarded clone; `stats()` on an original or an untracked clone; opening a clone written by a newer Artisan |
 | `FileNotFoundError`, `FileExistsError` | missing sources or makefile; existing clone or export target |

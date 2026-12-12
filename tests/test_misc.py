@@ -14,7 +14,7 @@ def test_public_names():
         assert hasattr(artisan, name), name
     for gone in ["Action"]:
         assert not hasattr(artisan, gone)
-    assert artisan.__version__ == "2.1"
+    assert artisan.__version__ == "2.2"
 
 
 def test_quiet_by_default(project, capsys, caplog):

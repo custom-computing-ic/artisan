@@ -1,0 +1,7 @@
+#define N 64
+
+void kernel(float a[N], float b[N], float out[N]) {
+  for (int i = 0; i < N; i++) {
+    out[i] = a[i] * b[i];
+  }
+}

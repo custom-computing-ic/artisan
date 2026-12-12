@@ -11,4 +11,4 @@ from heterograph import *
 __all__ = heterograph.__all__
 __all__.extend(['Ast', 'Weave', 'ParseError', 'WeaveError', 'StateError', 'ExecResult', 'verbose'])
 
-__version__ = "2.1"
+__version__ = "2.2"
